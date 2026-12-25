@@ -67,7 +67,7 @@ document.addEventListener('visibilitychange', () => { if(document.visibilityStat
 const Motion = (function(){
   function norm(v){ const n = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0]/n, v[1]/n, v[2]/n]; }
   function angle(a, b){ const A = norm(a), B = norm(b); const d = A[0]*B[0] + A[1]*B[1] + A[2]*B[2]; return Math.acos(Math.max(-1, Math.min(1, d))) * 180 / Math.PI; }
-  function make(){ return {ema:0, g:null, ref:null, hi:0, tilt:0, calmSince:0, picked:false}; }
+  function make(){ return {ema:0, g:null, ref:null, hi:0, tilt:0, calmSince:0, restSince:0, picked:false}; }
   // s = {lin: movement in m/s2, g: [x,y,z] gravity}. Returns 'pickup', 'putback' or null.
   function step(st, s, now){
     st.ema = st.ema*0.85 + s.lin*0.15;
@@ -79,11 +79,16 @@ const Motion = (function(){
       st.tilt = ang > 25 ? st.tilt + 1 : 0;
       if(st.hi >= 12 || st.tilt >= 40){ st.picked = true; st.calmSince = 0; st.hi = 0; st.tilt = 0; return 'pickup'; }
     }else{
+      // Back on the stand: either the same spot for 4s, or completely motionless anywhere for 6s (a new spot, like leaning on a wall).
       const calm = st.ema < 0.5 && ang < 12;
-      if(calm){
-        if(!st.calmSince) st.calmSince = now;
-        if(now - st.calmSince >= 4000){ st.picked = false; st.hi = 0; st.tilt = 0; return 'putback'; }
-      }else st.calmSince = 0;
+      const rest = st.ema < 0.12;
+      if(calm){ if(!st.calmSince) st.calmSince = now; }else st.calmSince = 0;
+      if(rest){ if(!st.restSince) st.restSince = now; }else st.restSince = 0;
+      if((st.calmSince && now - st.calmSince >= 4000) || (st.restSince && now - st.restSince >= 6000)){
+        st.picked = false; st.hi = 0; st.tilt = 0; st.calmSince = 0; st.restSince = 0;
+        st.ref = st.g.slice();
+        return 'putback';
+      }
     }
     return null;
   }
@@ -140,7 +145,7 @@ function cameraScreen(ID){
   let stats = ls.get('sc_stats', null);
   if(!stats || stats.d !== today()) stats = {d: today(), studied: 0, pickups: 0};
   let peer = null, casting = false, localStream = null, lenses = [], lensIdx = -1;
-  let breakUntil = 0, hidden = false, wide = true, retryT = null;
+  let breakUntil = 0, hidden = false, wide = true, retryT = null, mode = 'auto';
   const conns = new Set(), calls = new Set();
   const det = Motion.make();
   let momAudio = null, lastTouch = Date.now(), momTalking = false;
@@ -228,6 +233,14 @@ function cameraScreen(ID){
       call.on('stream', ms => {
         if(!momAudio){ momAudio = new Audio(); momAudio.autoplay = true; }
         momAudio.srcObject = ms; momAudio.play().catch(() => {});
+        try{
+          call.peerConnection.getReceivers().forEach(r => {
+            if(r.track && r.track.kind === 'audio'){
+              try{ r.playoutDelayHint = 0; }catch(e){}
+              try{ r.jitterBufferTarget = 40; }catch(e){}
+            }
+          });
+        }catch(e){}
         tune(call); setStat();
       });
       const gone = () => { calls.delete(call); setStat(); };
@@ -268,6 +281,7 @@ function cameraScreen(ID){
     b.innerHTML =
       (casting ? '<button class="red" id="b-stop">Stop casting</button>' : '<button id="b-start">Start casting</button>') +
       (onBreak ? '<button class="alt" id="b-end">End break</button>' : '<button class="alt" id="b-b10">Break 10m</button><button class="alt" id="b-b20">Break 20m</button>') +
+      '<button class="alt" id="b-mode">Camera: ' + (mode === 'auto' ? 'Auto' : mode === 'rear' ? 'Back' : 'Front') + '</button>' +
       '<button class="alt" id="b-lens">Lens</button><button class="alt" id="b-cal">Recalibrate</button><button class="alt" id="b-dim">Screen off</button>';
     const g = id => document.getElementById(id);
     if(g('b-stop')) g('b-stop').onclick = stopCasting;
@@ -275,6 +289,12 @@ function cameraScreen(ID){
     if(g('b-end')) g('b-end').onclick = () => { breakUntil = 0; paintBar(); broadcast(); setStat(); };
     if(g('b-b10')) g('b-b10').onclick = () => { breakUntil = Date.now() + 10*60000; paintBar(); broadcast(); setStat(); };
     if(g('b-b20')) g('b-b20').onclick = () => { breakUntil = Date.now() + 20*60000; paintBar(); broadcast(); setStat(); };
+    g('b-mode').onclick = async () => {
+      mode = mode === 'auto' ? 'rear' : mode === 'rear' ? 'front' : 'auto';
+      if(mode === 'front'){ det.picked = true; await swapCamera('front'); }
+      else{ det.picked = false; det.ref = det.g ? det.g.slice() : null; await swapCamera('rear'); }
+      paintBar(); broadcast(); setStat();
+    };
     g('b-lens').onclick = async () => {
       await listLenses();
       if(!lenses.length){ setStat('Only one rear lens is visible to the browser.'); return; }
@@ -319,15 +339,15 @@ function cameraScreen(ID){
 
   function onMotion(e){
     const ag = e.accelerationIncludingGravity, a = e.acceleration;
-    if(!ag || ag.x == null) return;
+    if(!ag || ag.x == null || mode !== 'auto') return;
     const lin = (a && a.x != null) ? Math.hypot(a.x, a.y, a.z) : Math.abs(Math.hypot(ag.x, ag.y, ag.z) - 9.81);
     const ev = Motion.step(det, {lin: lin, g: [ag.x, ag.y, ag.z]}, Date.now());
     if(ev === 'pickup'){
       stats.pickups++; ls.set('sc_stats', stats);
       document.getElementById('dim').style.display = 'none'; lastTouch = Date.now();
-      swapCamera('front'); broadcast(); setStat();
+      swapCamera('front'); paintBar(); broadcast(); setStat();
     }else if(ev === 'putback'){
-      swapCamera('rear'); broadcast(); setStat();
+      swapCamera('rear'); paintBar(); broadcast(); setStat();
     }
   }
 }
@@ -412,6 +432,7 @@ function viewerScreen(CAMID){
     conn.on('data', onData);
     conn.on('open', () => {
       call = peer.call(CAMID, makeOut());
+      setTimeout(prepMic, 900);
       call.on('stream', ms => { vid.srcObject = ms; vid.play().catch(() => {}); lowLatency(call); });
       call.on('close', () => { vid.srcObject = null; });
     });
@@ -426,21 +447,25 @@ function viewerScreen(CAMID){
     conn = call = peer = null; vid.srcObject = null;
   }
 
+  // Get the mic ready ahead of time (muted until the button is held), so the first words are not delayed.
+  async function prepMic(){
+    try{
+      if(!micTrack || micTrack.readyState !== 'live'){
+        const ms = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, latency:0}});
+        micTrack = ms.getAudioTracks()[0];
+      }
+      micTrack.enabled = talking;
+      const snd = call && call.peerConnection.getSenders().find(x => x.track && x.track.kind === 'audio');
+      if(snd) await snd.replaceTrack(micTrack);
+    }catch(e){ micTrack = null; }
+  }
   async function setTalk(on){
     talking = on;
     $('talk').classList.toggle('on', on);
     $('talk').textContent = on ? 'Speaking...' : 'Hold to talk';
     try{ if(conn && conn.open) conn.send({t:'talk', on:on}); }catch(e){}
-    if(on && !micTrack){
-      try{
-        const ms = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true}});
-        micTrack = ms.getAudioTracks()[0];
-        micTrack.enabled = talking;
-        const snd = call && call.peerConnection.getSenders().find(x => x.track && x.track.kind === 'audio');
-        if(snd) await snd.replaceTrack(micTrack);
-      }catch(e){ $('talk').textContent = 'Mic blocked'; return; }
-    }
-    if(micTrack) micTrack.enabled = on;
+    if(on && !micTrack){ await prepMic(); if(!micTrack){ $('talk').textContent = 'Mic blocked'; return; } }
+    if(micTrack) micTrack.enabled = talking;
   }
   const tb = $('talk');
   tb.addEventListener('pointerdown', e => { e.preventDefault(); try{ tb.setPointerCapture(e.pointerId); }catch(x){} setTalk(true); });
