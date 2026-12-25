@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0d12">
+<title>Study Cam</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:#0b0d12;color:#e8ebf2;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+body{overflow:hidden}
+#app{height:100%}
+.screen{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;gap:14px}
+h1{font-size:22px;margin:0}
+p{margin:0;color:#aab1c2;line-height:1.5;max-width:420px}
+.small{font-size:13px;color:#7d859a}
+button{font:inherit;border:0;border-radius:12px;padding:12px 18px;background:#2b6cff;color:#fff;font-weight:600}
+button.alt{background:#1c2130;color:#dfe4f1}
+button.red{background:#c0392b}
+button:active{opacity:.7}
+.linkbox{width:100%;max-width:440px;background:#141926;border-radius:12px;padding:12px;text-align:left;word-break:break-all;font-size:12px;color:#9fb3ff}
+.linkbox b{display:block;color:#e8ebf2;font-size:14px;margin-bottom:4px}
+.row{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+/* viewer */
+#vwrap{position:fixed;inset:0;background:#000}
+#rv{width:100%;height:100%;object-fit:contain;background:#000}
+#chip{position:fixed;top:max(12px,env(safe-area-inset-top));left:12px;right:12px;display:flex;justify-content:space-between;gap:8px;pointer-events:none}
+.pill{background:rgba(11,13,18,.72);border-radius:999px;padding:7px 12px;font-size:13px;font-weight:600;backdrop-filter:blur(6px)}
+.live{color:#5be08a}.warn{color:#ffd166}.bad{color:#ff7b7b}
+#bottom{position:fixed;left:0;right:0;bottom:0;padding:12px 12px max(14px,env(safe-area-inset-bottom));display:flex;align-items:center;justify-content:space-between;gap:10px;background:linear-gradient(transparent,rgba(0,0,0,.7))}
+#talk{flex:0 0 auto;min-width:130px;padding:16px 22px;font-size:16px;touch-action:none;user-select:none;-webkit-user-select:none}
+#talk.on{background:#27ae60}
+#offscreen{position:fixed;inset:0;background:#0b0d12;display:none;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:24px;z-index:5}
+#offscreen h1{font-size:30px}
+/* camera */
+#camwrap{position:fixed;inset:0;display:flex;flex-direction:column}
+#pv{width:100%;flex:1;min-height:0;object-fit:contain;background:#000}
+#stat{padding:10px 14px;font-size:14px;display:flex;flex-direction:column;gap:3px}
+#bar{display:flex;gap:8px;flex-wrap:wrap;padding:8px 12px max(12px,env(safe-area-inset-bottom))}
+#bar button{padding:10px 12px;font-size:14px}
+#dim{position:fixed;inset:0;background:#000;display:none;z-index:9;align-items:flex-end;justify-content:center;color:#222;font-size:12px;padding-bottom:30px}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js"></script>
+<script>
+'use strict';
+const app = document.getElementById('app');
+const ls = {
+  get(k, d){ try{ const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); }catch(e){ return d; } },
+  set(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){} }
+};
+function fmtDur(s){ s = Math.max(0, Math.floor(s)); const h = Math.floor(s/3600), m = Math.floor(s%3600/60); return h ? h+'h '+m+'m' : m+'m'; }
+function fmtClock(ms){ return new Date(ms).toLocaleTimeString([], {hour:'numeric', minute:'2-digit'}); }
+function today(){ const d = new Date(); return d.getFullYear()+'-'+(d.getMonth()+1)+'-'+d.getDate(); }
+function newSecret(){
+  const a = new Uint8Array(16); crypto.getRandomValues(a);
+  return Array.from(a, b => (b % 36).toString(36)).join('') + Date.now().toString(36);
+}
+async function keepAwake(){
+  try{ if('wakeLock' in navigator){ const wl = await navigator.wakeLock.request('screen'); wl.addEventListener('release', () => {}); } }catch(e){}
+}
+document.addEventListener('visibilitychange', () => { if(document.visibilityState === 'visible' && window.__awake) keepAwake(); });
+
+// MOTION-START
+const Motion = (function(){
+  function norm(v){ const n = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0]/n, v[1]/n, v[2]/n]; }
+  function angle(a, b){ const A = norm(a), B = norm(b); const d = A[0]*B[0] + A[1]*B[1] + A[2]*B[2]; return Math.acos(Math.max(-1, Math.min(1, d))) * 180 / Math.PI; }
+  function make(){ return {ema:0, g:null, ref:null, hi:0, tilt:0, calmSince:0, picked:false}; }
+  // s = {lin: movement in m/s2, g: [x,y,z] gravity}. Returns 'pickup', 'putback' or null.
+  function step(st, s, now){
+    st.ema = st.ema*0.85 + s.lin*0.15;
+    st.g = st.g ? st.g.map((v, i) => v*0.92 + s.g[i]*0.08) : s.g.slice();
+    if(!st.ref) return null;
+    const ang = angle(st.g, st.ref);
+    if(!st.picked){
+      st.hi = st.ema > 1.2 ? st.hi + 1 : Math.max(0, st.hi - 2);
+      st.tilt = ang > 25 ? st.tilt + 1 : 0;
+      if(st.hi >= 12 || st.tilt >= 40){ st.picked = true; st.calmSince = 0; st.hi = 0; st.tilt = 0; return 'pickup'; }
+    }else{
+      const calm = st.ema < 0.5 && ang < 12;
+      if(calm){
+        if(!st.calmSince) st.calmSince = now;
+        if(now - st.calmSince >= 4000){ st.picked = false; st.hi = 0; st.tilt = 0; return 'putback'; }
+      }else st.calmSince = 0;
+    }
+    return null;
+  }
+  return {make, step, angle};
+})();
+// MOTION-END
+
+const hash = location.hash.replace(/^#/, '');
+const mm = hash.match(/^(cam|view)=([a-z0-9]{16,})$/);
+if(typeof Peer === 'undefined'){
+  app.innerHTML = '<div class="screen"><h1>Could not load</h1><p>Check the internet connection and reload this page.</p></div>';
+}else if(!mm){
+  setupScreen();
+}else if(mm[1] === 'cam'){
+  cameraScreen('studycam-' + mm[2]);
+}else{
+  viewerScreen('studycam-' + mm[2]);
+}
+
+/* ---------------- setup ---------------- */
+function setupScreen(){
+  let secret = ls.get('sc_secret', null);
+  app.innerHTML = '<div class="screen"><h1>Study Cam</h1>' +
+    '<p>Make two private links. One is for your phone (the camera). One is for your mom (the viewer).</p>' +
+    '<button id="mk">' + (secret ? 'Show my links' : 'Create my private links') + '</button><div id="out" style="width:100%;display:flex;flex-direction:column;align-items:center;gap:12px"></div></div>';
+  document.getElementById('mk').onclick = () => {
+    if(!secret){ secret = newSecret(); ls.set('sc_secret', secret); }
+    const base = location.origin + location.pathname;
+    const cam = base + '#cam=' + secret, view = base + '#view=' + secret;
+    const out = document.getElementById('out');
+    out.innerHTML =
+      '<div class="linkbox"><b>1. Camera link (your phone)</b>' + cam + '</div>' +
+      '<div class="row"><button class="alt" id="c1">Copy</button><button id="o1">Open camera page</button></div>' +
+      '<div class="linkbox"><b>2. Viewer link (your mom)</b>' + view + '</div>' +
+      '<div class="row"><button class="alt" id="c2">Copy</button><button id="s2">Share to mom</button></div>' +
+      '<p class="small">Anyone with a link can watch, so share the viewer link only with your mom. Do not post these links anywhere.</p>';
+    const copy = async t => { try{ await navigator.clipboard.writeText(t); alert('Copied'); }catch(e){ prompt('Copy this link', t); } };
+    document.getElementById('c1').onclick = () => copy(cam);
+    document.getElementById('c2').onclick = () => copy(view);
+    document.getElementById('o1').onclick = () => { location.href = cam; location.reload(); };
+    document.getElementById('s2').onclick = async () => {
+      try{ await navigator.share({title:'Study Cam viewer', text:'Open this to watch', url:view}); }catch(e){ copy(view); }
+    };
+  };
+}
+
+/* ---------------- camera (your phone) ---------------- */
+function cameraScreen(ID){
+  app.innerHTML = '<div class="screen"><h1>Study Cam: camera</h1>' +
+    '<p>Put the phone on the stand, plug in the charger, then tap Start. You get 5 seconds to place it. The app remembers that spot, so it can tell when you pick the phone up.</p>' +
+    '<button id="go">Start</button><p class="small">Keep this page open and the screen on. If you leave the page, your mom sees that the stream paused.</p></div>';
+  document.getElementById('go').onclick = begin;
+
+  let stats = ls.get('sc_stats', null);
+  if(!stats || stats.d !== today()) stats = {d: today(), studied: 0, pickups: 0};
+  let peer = null, casting = false, localStream = null, lenses = [], lensIdx = -1;
+  let breakUntil = 0, hidden = false, wide = true, retryT = null;
+  const conns = new Set(), calls = new Set();
+  const det = Motion.make();
+  let momAudio = null, lastTouch = Date.now(), momTalking = false;
+
+  function status(){
+    if(breakUntil > Date.now()) return 'break';
+    if(det.picked) return 'picked';
+    if(hidden) return 'away';
+    return 'studying';
+  }
+  function snapshot(){ return {t:'s', status: status(), breakUntil: breakUntil > Date.now() ? breakUntil : 0, studied: stats.studied, pickups: stats.pickups, wide: wide}; }
+  function broadcast(){ const m = snapshot(); conns.forEach(c => { try{ if(c.open) c.send(m); }catch(e){} }); }
+
+  async function openCam(kind){
+    const base = {width:{ideal:1280}, height:{ideal:720}, frameRate:{ideal:20, max:24}};
+    let v;
+    if(kind === 'front') v = Object.assign({facingMode:'user'}, base);
+    else if(lensIdx >= 0 && lenses[lensIdx]) v = Object.assign({deviceId:{exact:lenses[lensIdx].deviceId}}, base);
+    else v = Object.assign({facingMode:{ideal:'environment'}}, base);
+    const s = await navigator.mediaDevices.getUserMedia({video:v, audio:false});
+    const t = s.getVideoTracks()[0];
+    try{ t.contentHint = 'motion'; }catch(e){}
+    try{
+      const c = t.getCapabilities ? t.getCapabilities() : {};
+      if(kind !== 'front' && wide && c.zoom && c.zoom.min < 1){ await t.applyConstraints({advanced:[{zoom:c.zoom.min}]}); }
+    }catch(e){}
+    return s;
+  }
+  async function listLenses(){
+    try{
+      const d = await navigator.mediaDevices.enumerateDevices();
+      lenses = d.filter(x => x.kind === 'videoinput' && /back|rear|environment/i.test(x.label));
+    }catch(e){ lenses = []; }
+  }
+  async function swapCamera(kind){
+    const old = localStream;
+    if(old) old.getTracks().forEach(t => t.stop());
+    let s;
+    try{ s = await openCam(kind); }
+    catch(e){ try{ lensIdx = -1; s = await openCam(kind); }catch(e2){ setStat('Camera error: ' + (e2.name || e2)); return; } }
+    localStream = s;
+    document.getElementById('pv').srcObject = s;
+    const nt = s.getVideoTracks()[0];
+    calls.forEach(c => {
+      try{ const snd = c.peerConnection.getSenders().find(x => x.track === null || (x.track && x.track.kind === 'video')); if(snd) snd.replaceTrack(nt); }catch(e){}
+    });
+    paintBar();
+  }
+  async function tune(call){
+    setTimeout(async () => {
+      try{
+        for(const s of call.peerConnection.getSenders()){
+          if(s.track && s.track.kind === 'video'){
+            const p = s.getParameters();
+            if(!p.encodings || !p.encodings.length) p.encodings = [{}];
+            p.encodings[0].maxBitrate = 1500000;
+            p.encodings[0].maxFramerate = 20;
+            p.degradationPreference = 'maintain-framerate';
+            await s.setParameters(p);
+          }
+        }
+      }catch(e){}
+    }, 600);
+  }
+
+  function startCasting(){
+    if(casting) return;
+    casting = true;
+    makePeer();
+    paintBar(); setStat();
+  }
+  function makePeer(){
+    peer = new Peer(ID, {debug:0});
+    peer.on('open', () => { setStat(); });
+    peer.on('connection', c => {
+      conns.add(c);
+      c.on('open', () => { try{ c.send(snapshot()); }catch(e){} });
+      c.on('data', d => { if(d && d.t === 'talk'){ momTalking = !!d.on; setStat(); } });
+      c.on('close', () => { conns.delete(c); momTalking = false; setStat(); });
+      c.on('error', () => { conns.delete(c); });
+    });
+    peer.on('call', call => {
+      call.answer(localStream);
+      calls.add(call);
+      call.on('stream', ms => {
+        if(!momAudio){ momAudio = new Audio(); momAudio.autoplay = true; }
+        momAudio.srcObject = ms; momAudio.play().catch(() => {});
+        tune(call); setStat();
+      });
+      const gone = () => { calls.delete(call); setStat(); };
+      call.on('close', gone); call.on('error', gone);
+    });
+    peer.on('disconnected', () => { if(casting && peer && !peer.destroyed){ setTimeout(() => { try{ peer.reconnect(); }catch(e){} }, 2000); } });
+    peer.on('error', err => {
+      if(err.type === 'unavailable-id'){
+        try{ peer.destroy(); }catch(e){}
+        clearTimeout(retryT);
+        retryT = setTimeout(() => { if(casting) makePeer(); }, 3000);
+      }
+    });
+  }
+  function stopCasting(){
+    casting = false;
+    clearTimeout(retryT);
+    conns.forEach(c => { try{ c.close(); }catch(e){} }); conns.clear();
+    calls.forEach(c => { try{ c.close(); }catch(e){} }); calls.clear();
+    try{ if(peer) peer.destroy(); }catch(e){}
+    peer = null; paintBar(); setStat();
+  }
+
+  function setStat(extra){
+    const el = document.getElementById('stat'); if(!el) return;
+    const st = status();
+    const label = !casting ? 'Casting is OFF. Your mom sees "not studying".' :
+      st === 'break' ? 'On a break until ' + fmtClock(breakUntil) :
+      st === 'picked' ? 'Phone picked up. Front camera is on.' :
+      st === 'away' ? 'Page in background. Stream paused.' : 'Studying. Live to your mom when she opens the app.';
+    el.innerHTML = '<div><b>' + label + '</b></div>' +
+      '<div class="small">Viewers: ' + calls.size + (momTalking ? ' , mom is speaking' : '') + ' | Studied today: ' + fmtDur(stats.studied) + ' | Pick-ups: ' + stats.pickups + '</div>' +
+      '<div class="small">' + (extra || (lenses.length ? 'Lens: ' + (lensIdx >= 0 && lenses[lensIdx] ? lenses[lensIdx].label : 'auto') + ' (' + lenses.length + ' rear)' : '')) + '</div>';
+  }
+  function paintBar(){
+    const b = document.getElementById('bar'); if(!b) return;
+    const onBreak = breakUntil > Date.now();
+    b.innerHTML =
+      (casting ? '<button class="red" id="b-stop">Stop casting</button>' : '<button id="b-start">Start casting</button>') +
+      (onBreak ? '<button class="alt" id="b-end">End break</button>' : '<button class="alt" id="b-b10">Break 10m</button><button class="alt" id="b-b20">Break 20m</button>') +
+      '<button class="alt" id="b-lens">Lens</button><button class="alt" id="b-cal">Recalibrate</button><button class="alt" id="b-dim">Screen off</button>';
+    const g = id => document.getElementById(id);
+    if(g('b-stop')) g('b-stop').onclick = stopCasting;
+    if(g('b-start')) g('b-start').onclick = startCasting;
+    if(g('b-end')) g('b-end').onclick = () => { breakUntil = 0; paintBar(); broadcast(); setStat(); };
+    if(g('b-b10')) g('b-b10').onclick = () => { breakUntil = Date.now() + 10*60000; paintBar(); broadcast(); setStat(); };
+    if(g('b-b20')) g('b-b20').onclick = () => { breakUntil = Date.now() + 20*60000; paintBar(); broadcast(); setStat(); };
+    g('b-lens').onclick = async () => {
+      await listLenses();
+      if(!lenses.length){ setStat('Only one rear lens is visible to the browser.'); return; }
+      lensIdx = (lensIdx + 1) % lenses.length;
+      await swapCamera(det.picked ? 'front' : 'rear');
+      setStat();
+    };
+    g('b-cal').onclick = () => { det.ref = det.g ? det.g.slice() : null; det.picked = false; broadcast(); setStat('Spot saved. Put the phone on the stand.'); };
+    g('b-dim').onclick = () => { document.getElementById('dim').style.display = 'flex'; };
+  }
+
+  async function begin(){
+    window.__awake = true; keepAwake();
+    app.innerHTML = '<div class="screen"><h1 id="cd">Starting camera</h1><p>Place the phone on the stand now.</p></div>';
+    try{ localStream = await openCam('rear'); }
+    catch(e){
+      app.innerHTML = '<div class="screen"><h1>Camera blocked</h1><p>Allow camera access for this page in Chrome, then reload.</p></div>'; return;
+    }
+    await listLenses();
+    app.innerHTML =
+      '<div id="camwrap"><video id="pv" muted playsinline autoplay></video><div id="stat"></div><div id="bar"></div></div>' +
+      '<div id="dim"><span>tap to wake</span></div>';
+    const pv = document.getElementById('pv'); pv.srcObject = localStream;
+    document.getElementById('dim').addEventListener('pointerdown', ev => { ev.stopPropagation(); document.getElementById('dim').style.display = 'none'; lastTouch = Date.now(); });
+    document.addEventListener('pointerdown', () => { lastTouch = Date.now(); });
+    paintBar(); setStat('Place the phone on the stand. Saving the spot in 5 seconds.');
+    window.addEventListener('devicemotion', onMotion);
+    document.addEventListener('visibilitychange', () => { hidden = document.visibilityState === 'hidden'; broadcast(); setStat(); });
+    setTimeout(() => { det.ref = det.g ? det.g.slice() : null; startCasting(); }, 5000);
+    // second-by-second work
+    let n = 0;
+    setInterval(() => {
+      if(stats.d !== today()) stats = {d: today(), studied: 0, pickups: 0};
+      if(breakUntil && breakUntil <= Date.now()){ breakUntil = 0; paintBar(); }
+      if(casting && status() === 'studying') stats.studied++;
+      n++; if(n % 10 === 0) ls.set('sc_stats', stats);
+      if(n % 2 === 0) broadcast();
+      if(n % 5 === 0) setStat();
+      if(Date.now() - lastTouch > 30000 && !det.picked){ document.getElementById('dim').style.display = 'flex'; }
+    }, 1000);
+  }
+
+  function onMotion(e){
+    const ag = e.accelerationIncludingGravity, a = e.acceleration;
+    if(!ag || ag.x == null) return;
+    const lin = (a && a.x != null) ? Math.hypot(a.x, a.y, a.z) : Math.abs(Math.hypot(ag.x, ag.y, ag.z) - 9.81);
+    const ev = Motion.step(det, {lin: lin, g: [ag.x, ag.y, ag.z]}, Date.now());
+    if(ev === 'pickup'){
+      stats.pickups++; ls.set('sc_stats', stats);
+      document.getElementById('dim').style.display = 'none'; lastTouch = Date.now();
+      swapCamera('front'); broadcast(); setStat();
+    }else if(ev === 'putback'){
+      swapCamera('rear'); broadcast(); setStat();
+    }
+  }
+}
+
+/* ---------------- viewer (mom's phone) ---------------- */
+function viewerScreen(CAMID){
+  window.__awake = true; keepAwake();
+  app.innerHTML =
+    '<div id="vwrap"><video id="rv" muted playsinline autoplay></video>' +
+    '<div id="chip"><span class="pill" id="p1">Connecting</span><span class="pill" id="p2"></span></div>' +
+    '<div id="bottom"><span class="pill" id="p3"></span><button id="talk" class="alt">Hold to talk</button></div></div>' +
+    '<div id="offscreen"><h1>He is not studying</h1><p id="offsub"></p><p class="small">This screen checks again by itself. You can leave it open.</p></div>';
+  const $ = id => document.getElementById(id);
+  const vid = $('rv');
+  let peer = null, conn = null, call = null, lastMsg = 0, last = ls.get('sc_last', null);
+  let state = null, retryT = null, micTrack = null, silent = null, outStream = null, talking = false;
+
+  function showOff(){
+    $('offscreen').style.display = 'flex';
+    const l = last;
+    $('offsub').textContent = l ? ('Last seen ' + fmtClock(l.at) + '. Studied ' + fmtDur(l.studied) + ' today, picked up the phone ' + l.pickups + ' times.') : 'The camera is not on.';
+    $('p1').textContent = 'Offline'; $('p1').className = 'pill bad';
+  }
+  function hideOff(){ $('offscreen').style.display = 'none'; }
+
+  function paint(){
+    if(!state) return;
+    hideOff();
+    const s = state.status;
+    const p1 = $('p1');
+    if(Date.now() - lastMsg > 7000){ p1.textContent = 'Stream paused (the phone may be in use)'; p1.className = 'pill warn'; }
+    else if(s === 'break'){ p1.textContent = 'On a break, back at ' + fmtClock(state.breakUntil); p1.className = 'pill warn'; }
+    else if(s === 'picked'){ p1.textContent = 'Phone picked up'; p1.className = 'pill warn'; }
+    else if(s === 'away'){ p1.textContent = 'Left the camera page (phone in use?)'; p1.className = 'pill warn'; }
+    else { p1.textContent = 'Studying, live'; p1.className = 'pill live'; }
+    $('p3').textContent = 'Studied ' + fmtDur(state.studied) + ' | Pick-ups ' + state.pickups;
+  }
+  function onData(d){
+    if(!d || d.t !== 's') return;
+    lastMsg = Date.now(); state = d;
+    last = {at: lastMsg, studied: d.studied, pickups: d.pickups}; ls.set('sc_last', last);
+    paint();
+  }
+
+  function makeOut(){
+    if(outStream) return outStream;
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    const dest = ac.createMediaStreamDestination();
+    silent = dest.stream.getAudioTracks()[0];
+    const cv = document.createElement('canvas'); cv.width = 16; cv.height = 16;
+    cv.getContext('2d').fillRect(0, 0, 16, 16);
+    const vt = cv.captureStream(1).getVideoTracks()[0];
+    outStream = new MediaStream([silent, vt]);
+    return outStream;
+  }
+  function lowLatency(c){
+    try{
+      c.peerConnection.getReceivers().forEach(r => {
+        if(r.track && r.track.kind === 'video'){
+          try{ r.playoutDelayHint = 0; }catch(e){}
+          try{ r.jitterBufferTarget = 0; }catch(e){}
+        }
+      });
+    }catch(e){}
+  }
+
+  function start(){
+    teardown();
+    $('p1').textContent = 'Connecting'; $('p1').className = 'pill';
+    peer = new Peer({debug:0});
+    peer.on('open', connectCam);
+    peer.on('error', err => {
+      if(err.type === 'peer-unavailable'){ showOff(); clearTimeout(retryT); retryT = setTimeout(connectCam, 4000); }
+      else{ showOff(); $('p1').textContent = 'No connection'; clearTimeout(retryT); retryT = setTimeout(start, 5000); }
+    });
+    peer.on('disconnected', () => { try{ peer.reconnect(); }catch(e){} });
+  }
+  function connectCam(){
+    if(!peer || peer.destroyed) return;
+    try{ if(conn) conn.close(); if(call) call.close(); }catch(e){}
+    conn = peer.connect(CAMID, {reliable:true});
+    conn.on('data', onData);
+    conn.on('open', () => {
+      call = peer.call(CAMID, makeOut());
+      call.on('stream', ms => { vid.srcObject = ms; vid.play().catch(() => {}); lowLatency(call); });
+      call.on('close', () => { vid.srcObject = null; });
+    });
+    conn.on('close', () => { showOff(); clearTimeout(retryT); retryT = setTimeout(connectCam, 3000); });
+    conn.on('error', () => { showOff(); clearTimeout(retryT); retryT = setTimeout(connectCam, 4000); });
+  }
+  function teardown(){
+    clearTimeout(retryT);
+    try{ if(conn) conn.close(); }catch(e){}
+    try{ if(call) call.close(); }catch(e){}
+    try{ if(peer) peer.destroy(); }catch(e){}
+    conn = call = peer = null; vid.srcObject = null;
+  }
+
+  async function setTalk(on){
+    talking = on;
+    $('talk').classList.toggle('on', on);
+    $('talk').textContent = on ? 'Speaking...' : 'Hold to talk';
+    try{ if(conn && conn.open) conn.send({t:'talk', on:on}); }catch(e){}
+    if(on && !micTrack){
+      try{
+        const ms = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true}});
+        micTrack = ms.getAudioTracks()[0];
+        micTrack.enabled = talking;
+        const snd = call && call.peerConnection.getSenders().find(x => x.track && x.track.kind === 'audio');
+        if(snd) await snd.replaceTrack(micTrack);
+      }catch(e){ $('talk').textContent = 'Mic blocked'; return; }
+    }
+    if(micTrack) micTrack.enabled = on;
+  }
+  const tb = $('talk');
+  tb.addEventListener('pointerdown', e => { e.preventDefault(); try{ tb.setPointerCapture(e.pointerId); }catch(x){} setTalk(true); });
+  ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(n => tb.addEventListener(n, () => { if(talking) setTalk(false); }));
+  vid.addEventListener('dblclick', () => { if(document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen().catch(() => {}); });
+
+  setInterval(() => { if(state && $('offscreen').style.display !== 'flex') paint(); }, 1000);
+  document.addEventListener('visibilitychange', () => {
+    if(document.visibilityState === 'hidden') teardown();
+    else start();
+  });
+  showOff(); $('p1').textContent = 'Connecting';
+  start();
+}
+</script>
+</body>
+</html>
