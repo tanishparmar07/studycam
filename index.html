@@ -29,7 +29,8 @@ button:active{opacity:.7}
 .live{color:#5be08a}.warn{color:#ffd166}.bad{color:#ff7b7b}
 #bottom{position:fixed;left:0;right:0;bottom:0;padding:12px 12px max(14px,env(safe-area-inset-bottom));display:flex;align-items:center;justify-content:space-between;gap:10px;background:linear-gradient(transparent,rgba(0,0,0,.7))}
 #talk{flex:0 0 auto;min-width:130px;padding:16px 22px;font-size:16px;touch-action:none;user-select:none;-webkit-user-select:none}
-#talk.on{background:#27ae60}
+#talk.on,#reply.on{background:#27ae60}
+.pill:empty{display:none}
 #offscreen{position:fixed;inset:0;background:#0b0d12;display:none;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:24px;z-index:5}
 #offscreen h1{font-size:30px}
 /* camera */
@@ -59,7 +60,8 @@ function newSecret(){
   return Array.from(a, b => (b % 36).toString(36)).join('') + Date.now().toString(36);
 }
 async function keepAwake(){
-  try{ if('wakeLock' in navigator){ const wl = await navigator.wakeLock.request('screen'); wl.addEventListener('release', () => {}); } }catch(e){}
+  try{ if('wakeLock' in navigator){ return await navigator.wakeLock.request('screen'); } }catch(e){}
+  return null;
 }
 document.addEventListener('visibilitychange', () => { if(document.visibilityState === 'visible' && window.__awake) keepAwake(); });
 
@@ -149,6 +151,7 @@ function cameraScreen(ID){
   const conns = new Set(), calls = new Set();
   const det = Motion.make();
   let momAudio = null, lastTouch = Date.now(), momTalking = false;
+  let micTrack = null, silentCam = null, camBusy = null, idleT = null, replying = false;
 
   function status(){
     if(breakUntil > Date.now()) return 'break';
@@ -190,9 +193,51 @@ function cameraScreen(ID){
     document.getElementById('pv').srcObject = s;
     const nt = s.getVideoTracks()[0];
     calls.forEach(c => {
-      try{ const snd = c.peerConnection.getSenders().find(x => x.track === null || (x.track && x.track.kind === 'video')); if(snd) snd.replaceTrack(nt); }catch(e){}
+      try{ const snd = c.peerConnection.getSenders().find(x => x.track && x.track.kind === 'video'); if(snd) snd.replaceTrack(nt); }catch(e){}
     });
     paintBar();
+  }
+  function camLive(){ return !!localStream && localStream.getVideoTracks().some(t => t.readyState === 'live'); }
+  function ensureCam(){
+    if(camLive()) return Promise.resolve();
+    if(!camBusy){ camBusy = swapCamera((det.picked || mode === 'front') ? 'front' : 'rear').then(() => { camBusy = null; }, () => { camBusy = null; }); }
+    return camBusy;
+  }
+  function noViewers(){ return calls.size === 0 && conns.size === 0; }
+  function releaseCam(){
+    if(localStream) localStream.getTracks().forEach(t => t.stop());
+    if(micTrack){ try{ micTrack.stop(); }catch(e){} micTrack = null; }
+    const pv = document.getElementById('pv'); if(pv) pv.srcObject = null;
+  }
+  // Battery: with nobody watching for 90 seconds, switch the camera hardware off. It wakes up as soon as your mom opens the app.
+  function checkIdle(){
+    clearTimeout(idleT);
+    if(noViewers()) idleT = setTimeout(() => { if(noViewers()) releaseCam(); }, 90000);
+  }
+  function getSilent(){
+    if(!silentCam){ const ac = new (window.AudioContext || window.webkitAudioContext)(); silentCam = ac.createMediaStreamDestination().stream.getAudioTracks()[0]; }
+    return silentCam;
+  }
+  async function prepMic(){
+    try{
+      if(!micTrack || micTrack.readyState !== 'live'){
+        const ms = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}});
+        micTrack = ms.getAudioTracks()[0];
+      }
+      micTrack.enabled = replying;
+      for(const c of calls){
+        const snd = c.peerConnection.getSenders().find(x => x.track && x.track.kind === 'audio');
+        if(snd) await snd.replaceTrack(micTrack);
+      }
+    }catch(e){ micTrack = null; }
+  }
+  async function setReply(on){
+    replying = on;
+    const b = document.getElementById('reply');
+    if(b){ b.classList.toggle('on', on); b.textContent = on ? 'Speaking... (release to stop)' : 'Hold to reply to mom'; }
+    conns.forEach(c => { try{ if(c.open) c.send({t:'reply', on:on}); }catch(e){} });
+    if(on && (!micTrack || micTrack.readyState !== 'live')) await prepMic();
+    if(micTrack) micTrack.enabled = replying;
   }
   async function tune(call){
     setTimeout(async () => {
@@ -215,6 +260,7 @@ function cameraScreen(ID){
     if(casting) return;
     casting = true;
     makePeer();
+    checkIdle();
     paintBar(); setStat();
   }
   function makePeer(){
@@ -222,14 +268,19 @@ function cameraScreen(ID){
     peer.on('open', () => { setStat(); });
     peer.on('connection', c => {
       conns.add(c);
+      clearTimeout(idleT); ensureCam();
       c.on('open', () => { try{ c.send(snapshot()); }catch(e){} });
       c.on('data', d => { if(d && d.t === 'talk'){ momTalking = !!d.on; setStat(); } });
-      c.on('close', () => { conns.delete(c); momTalking = false; setStat(); });
-      c.on('error', () => { conns.delete(c); });
+      c.on('close', () => { conns.delete(c); momTalking = false; setStat(); checkIdle(); });
+      c.on('error', () => { conns.delete(c); checkIdle(); });
     });
-    peer.on('call', call => {
-      call.answer(localStream);
+    peer.on('call', async call => {
+      clearTimeout(idleT);
+      await ensureCam();
+      if(!camLive()){ try{ call.close(); }catch(e){} return; }
+      call.answer(new MediaStream([...localStream.getVideoTracks(), getSilent()]));
       calls.add(call);
+      setTimeout(prepMic, 900);
       call.on('stream', ms => {
         if(!momAudio){ momAudio = new Audio(); momAudio.autoplay = true; }
         momAudio.srcObject = ms; momAudio.play().catch(() => {});
@@ -243,7 +294,7 @@ function cameraScreen(ID){
         }catch(e){}
         tune(call); setStat();
       });
-      const gone = () => { calls.delete(call); setStat(); };
+      const gone = () => { calls.delete(call); setStat(); checkIdle(); };
       call.on('close', gone); call.on('error', gone);
     });
     peer.on('disconnected', () => { if(casting && peer && !peer.destroyed){ setTimeout(() => { try{ peer.reconnect(); }catch(e){} }, 2000); } });
@@ -261,7 +312,7 @@ function cameraScreen(ID){
     conns.forEach(c => { try{ c.close(); }catch(e){} }); conns.clear();
     calls.forEach(c => { try{ c.close(); }catch(e){} }); calls.clear();
     try{ if(peer) peer.destroy(); }catch(e){}
-    peer = null; paintBar(); setStat();
+    peer = null; releaseCam(); paintBar(); setStat();
   }
 
   function setStat(extra){
@@ -315,11 +366,16 @@ function cameraScreen(ID){
     }
     await listLenses();
     app.innerHTML =
-      '<div id="camwrap"><video id="pv" muted playsinline autoplay></video><div id="stat"></div><div id="bar"></div></div>' +
+      '<div id="camwrap"><video id="pv" muted playsinline autoplay></video><div id="stat"></div>' +
+      '<div style="padding:0 12px"><button id="reply" class="alt" style="width:100%;padding:16px;font-size:16px;touch-action:none;user-select:none;-webkit-user-select:none">Hold to reply to mom</button></div>' +
+      '<div id="bar"></div></div>' +
       '<div id="dim"><span>tap to wake</span></div>';
     const pv = document.getElementById('pv'); pv.srcObject = localStream;
     document.getElementById('dim').addEventListener('pointerdown', ev => { ev.stopPropagation(); document.getElementById('dim').style.display = 'none'; lastTouch = Date.now(); });
     document.addEventListener('pointerdown', () => { lastTouch = Date.now(); });
+    const rb = document.getElementById('reply');
+    rb.addEventListener('pointerdown', e => { e.preventDefault(); try{ rb.setPointerCapture(e.pointerId); }catch(x){} setReply(true); });
+    ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(n => rb.addEventListener(n, () => { if(replying) setReply(false); }));
     paintBar(); setStat('Place the phone on the stand. Saving the spot in 5 seconds.');
     window.addEventListener('devicemotion', onMotion);
     document.addEventListener('visibilitychange', () => { hidden = document.visibilityState === 'hidden'; broadcast(); setStat(); });
@@ -345,16 +401,19 @@ function cameraScreen(ID){
     if(ev === 'pickup'){
       stats.pickups++; ls.set('sc_stats', stats);
       document.getElementById('dim').style.display = 'none'; lastTouch = Date.now();
-      swapCamera('front'); paintBar(); broadcast(); setStat();
+      if(camLive()) swapCamera('front'); paintBar(); broadcast(); setStat();
     }else if(ev === 'putback'){
-      swapCamera('rear'); paintBar(); broadcast(); setStat();
+      if(camLive()) swapCamera('rear'); paintBar(); broadcast(); setStat();
     }
   }
 }
 
 /* ---------------- viewer (mom's phone) ---------------- */
 function viewerScreen(CAMID){
-  window.__awake = true; keepAwake();
+  // Battery on her phone: keep her screen awake for 5 minutes only, then let it sleep (the stream stops with it).
+  window.__awake = false;
+  function holdScreen(){ keepAwake().then(wl => { if(wl) setTimeout(() => { try{ wl.release(); }catch(e){} }, 300000); }); }
+  holdScreen();
   app.innerHTML =
     '<div id="vwrap"><video id="rv" muted playsinline autoplay></video>' +
     '<div id="chip"><span class="pill" id="p1">Connecting</span><span class="pill" id="p2"></span></div>' +
@@ -364,6 +423,8 @@ function viewerScreen(CAMID){
   const vid = $('rv');
   let peer = null, conn = null, call = null, lastMsg = 0, last = ls.get('sc_last', null);
   let state = null, retryT = null, micTrack = null, silent = null, outStream = null, talking = false;
+  const replyAudio = new Audio(); replyAudio.autoplay = true;
+  document.addEventListener('pointerdown', () => { replyAudio.play().catch(() => {}); });
 
   function showOff(){
     $('offscreen').style.display = 'flex';
@@ -386,6 +447,12 @@ function viewerScreen(CAMID){
     $('p3').textContent = 'Studied ' + fmtDur(state.studied) + ' | Pick-ups ' + state.pickups;
   }
   function onData(d){
+    if(d && d.t === 'reply'){
+      const p2 = $('p2');
+      p2.textContent = d.on ? 'He is replying' : ''; p2.className = d.on ? 'pill live' : 'pill';
+      if(d.on) replyAudio.play().catch(() => { p2.textContent = 'He is replying (tap the screen to hear)'; });
+      return;
+    }
     if(!d || d.t !== 's') return;
     lastMsg = Date.now(); state = d;
     last = {at: lastMsg, studied: d.studied, pickups: d.pickups}; ls.set('sc_last', last);
@@ -409,6 +476,9 @@ function viewerScreen(CAMID){
         if(r.track && r.track.kind === 'video'){
           try{ r.playoutDelayHint = 0; }catch(e){}
           try{ r.jitterBufferTarget = 0; }catch(e){}
+        }else if(r.track && r.track.kind === 'audio'){
+          try{ r.playoutDelayHint = 0; }catch(e){}
+          try{ r.jitterBufferTarget = 40; }catch(e){}
         }
       });
     }catch(e){}
@@ -433,7 +503,7 @@ function viewerScreen(CAMID){
     conn.on('open', () => {
       call = peer.call(CAMID, makeOut());
       setTimeout(prepMic, 900);
-      call.on('stream', ms => { vid.srcObject = ms; vid.play().catch(() => {}); lowLatency(call); });
+      call.on('stream', ms => { vid.srcObject = ms; vid.play().catch(() => {}); replyAudio.srcObject = ms; replyAudio.play().catch(() => {}); lowLatency(call); });
       call.on('close', () => { vid.srcObject = null; });
     });
     conn.on('close', () => { showOff(); clearTimeout(retryT); retryT = setTimeout(connectCam, 3000); });
@@ -475,7 +545,7 @@ function viewerScreen(CAMID){
   setInterval(() => { if(state && $('offscreen').style.display !== 'flex') paint(); }, 1000);
   document.addEventListener('visibilitychange', () => {
     if(document.visibilityState === 'hidden') teardown();
-    else start();
+    else{ start(); holdScreen(); }
   });
   showOff(); $('p1').textContent = 'Connecting';
   start();
