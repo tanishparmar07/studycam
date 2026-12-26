@@ -1,0 +1,2045 @@
+name: Build Study Cam app
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-app.yml'
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Write the app
+        run: |
+          mkdir -p app/src/main/java/com/tanish/studycam
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'StudyCam'
+          include ':app'
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.tanish.studycam'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.tanish.studycam'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+                  ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies {
+              implementation 'io.getstream:stream-webrtc-android:1.3.8'
+              implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+            <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+            <uses-permission android:name="android.permission.CAMERA"/>
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+            <uses-permission android:name="android.permission.WAKE_LOCK"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-feature android:name="android.hardware.camera" android:required="false"/>
+            <uses-feature android:name="android.hardware.microphone" android:required="false"/>
+            <application android:label="Study Cam" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <activity android:name=".CamActivity" android:exported="false" android:screenOrientation="portrait"/>
+              <activity android:name=".ViewerActivity" android:exported="false"
+                  android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"/>
+              <service android:name=".CamService" android:exported="false"
+                  android:foregroundServiceType="camera|microphone"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/tanish/studycam/Util.java <<'EOF'
+          package com.tanish.studycam;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.media.AudioManager;
+
+          import java.security.SecureRandom;
+          import java.text.SimpleDateFormat;
+          import java.util.Date;
+          import java.util.Locale;
+
+          final class Util {
+              private Util() {}
+
+              static SharedPreferences prefs(Context c) {
+                  return c.getSharedPreferences("sc", Context.MODE_PRIVATE);
+              }
+
+              static String newSecret() {
+                  String a = "abcdefghijklmnopqrstuvwxyz0123456789";
+                  SecureRandom r = new SecureRandom();
+                  StringBuilder b = new StringBuilder();
+                  for (int i = 0; i < 12; i++) b.append(a.charAt(r.nextInt(a.length())));
+                  return b.toString();
+              }
+
+              static String randomId(int n) {
+                  String a = "abcdefghijklmnopqrstuvwxyz0123456789";
+                  SecureRandom r = new SecureRandom();
+                  StringBuilder b = new StringBuilder();
+                  for (int i = 0; i < n; i++) b.append(a.charAt(r.nextInt(a.length())));
+                  return b.toString();
+              }
+
+              static String pretty(String s) {
+                  if (s == null || s.length() != 12) return String.valueOf(s);
+                  return s.substring(0, 4) + "-" + s.substring(4, 8) + "-" + s.substring(8, 12);
+              }
+
+              static String clean(String s) {
+                  if (s == null) return "";
+                  return s.toLowerCase(Locale.US).replaceAll("[^a-z0-9]", "");
+              }
+
+              static String dur(long sec) {
+                  if (sec < 0) sec = 0;
+                  long h = sec / 3600;
+                  long m = (sec % 3600) / 60;
+                  return h > 0 ? (h + "h " + m + "m") : (m + "m");
+              }
+
+              static String clock(long ms) {
+                  return new SimpleDateFormat("h:mm a", Locale.getDefault()).format(new Date(ms));
+              }
+
+              static String today() {
+                  return new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
+              }
+
+              static String camId(String secret) {
+                  return "scam-" + secret;
+              }
+
+              /** Route call audio to the loudspeaker while a session is running. */
+              static void speaker(Context c, boolean on) {
+                  try {
+                      AudioManager am = (AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
+                      if (am == null) return;
+                      if (on) {
+                          am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                          am.setSpeakerphoneOn(true);
+                      } else {
+                          am.setSpeakerphoneOn(false);
+                          am.setMode(AudioManager.MODE_NORMAL);
+                      }
+                  } catch (Exception ignored) {
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/tanish/studycam/Motion.java <<'EOF'
+          package com.tanish.studycam;
+
+          /** Detects "phone picked up" and "phone back on a stand" from accelerometer samples. */
+          final class Motion {
+              double ema = 0;
+              double[] g = null;
+              double[] ref = null;
+              int hi = 0;
+              int tilt = 0;
+              long calmSince = 0;
+              long restSince = 0;
+              boolean picked = false;
+
+              static double angle(double[] a, double[] b) {
+                  double na = Math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+                  double nb = Math.sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+                  if (na == 0) na = 1;
+                  if (nb == 0) nb = 1;
+                  double d = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (na * nb);
+                  d = Math.max(-1, Math.min(1, d));
+                  return Math.acos(d) * 180.0 / Math.PI;
+              }
+
+              /** lin = movement in m/s2 without gravity, v = raw accelerometer vector. Returns 1 pickup, 2 putback, 0 nothing. */
+              int step(double lin, double[] v, long now) {
+                  ema = ema * 0.85 + lin * 0.15;
+                  if (g == null) {
+                      g = new double[]{v[0], v[1], v[2]};
+                  } else {
+                      for (int i = 0; i < 3; i++) g[i] = g[i] * 0.92 + v[i] * 0.08;
+                  }
+                  if (ref == null) {
+                      // first calibration: the phone has been completely still for 6 seconds, so it is on its stand
+                      if (ema < 0.12) {
+                          if (restSince == 0) restSince = now;
+                          if (now - restSince >= 6000) { ref = new double[]{g[0], g[1], g[2]}; restSince = 0; }
+                      } else restSince = 0;
+                      return 0;
+                  }
+                  double ang = angle(g, ref);
+                  if (!picked) {
+                      hi = ema > 1.2 ? hi + 1 : Math.max(0, hi - 2);
+                      tilt = ang > 25 ? tilt + 1 : 0;
+                      if (hi >= 12 || tilt >= 40) {
+                          picked = true;
+                          calmSince = 0;
+                          restSince = 0;
+                          hi = 0;
+                          tilt = 0;
+                          return 1;
+                      }
+                  } else {
+                      // back on a stand: same spot for 4s, or completely still anywhere for 6s (leaning on a wall)
+                      boolean calm = ema < 0.5 && ang < 12;
+                      boolean rest = ema < 0.12;
+                      if (calm) { if (calmSince == 0) calmSince = now; } else calmSince = 0;
+                      if (rest) { if (restSince == 0) restSince = now; } else restSince = 0;
+                      if ((calmSince != 0 && now - calmSince >= 4000) || (restSince != 0 && now - restSince >= 6000)) {
+                          picked = false;
+                          hi = 0;
+                          tilt = 0;
+                          calmSince = 0;
+                          restSince = 0;
+                          ref = new double[]{g[0], g[1], g[2]};
+                          return 2;
+                      }
+                  }
+                  return 0;
+              }
+
+              void saveSpot() {
+                  if (g != null) ref = new double[]{g[0], g[1], g[2]};
+                  picked = false;
+                  hi = 0;
+                  tilt = 0;
+                  calmSince = 0;
+                  restSince = 0;
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/tanish/studycam/Signal.java <<'EOF'
+          package com.tanish.studycam;
+
+          import android.os.Handler;
+          import android.os.Looper;
+
+          import org.json.JSONObject;
+
+          import okhttp3.OkHttpClient;
+          import okhttp3.Request;
+          import okhttp3.Response;
+          import okhttp3.WebSocket;
+          import okhttp3.WebSocketListener;
+
+          /**
+           * Tiny client for the free PeerJS cloud signalling server. It only passes small
+           * setup messages between the two phones. Video and audio go straight phone to phone.
+           */
+          final class Signal {
+              interface Listener {
+                  void onOpen();
+                  void onMessage(String type, String src, JSONObject payload);
+                  void onClosed(boolean idTaken);
+              }
+
+              private final String id;
+              private final Listener listener;
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private final OkHttpClient client = new OkHttpClient();
+              private WebSocket ws;
+              private boolean closed = false;
+              private boolean opened = false;
+              private final Runnable beat = new Runnable() {
+                  @Override public void run() {
+                      if (closed) return;
+                      WebSocket w = ws;
+                      if (w != null) w.send("{\"type\":\"HEARTBEAT\"}");
+                      main.postDelayed(this, 5000);
+                  }
+              };
+
+              Signal(String id, Listener l) {
+                  this.id = id;
+                  this.listener = l;
+              }
+
+              void connect() {
+                  closed = false;
+                  opened = false;
+                  String url = "wss://0.peerjs.com/peerjs?key=peerjs&id=" + id + "&token=" + Util.randomId(10);
+                  Request req = new Request.Builder().url(url).build();
+                  ws = client.newWebSocket(req, new WebSocketListener() {
+                      @Override public void onMessage(WebSocket w, String text) {
+                          try {
+                              final JSONObject o = new JSONObject(text);
+                              final String type = o.optString("type");
+                              final String src = o.optString("src", "");
+                              final JSONObject payload = o.optJSONObject("payload");
+                              main.post(new Runnable() {
+                                  @Override public void run() {
+                                      if (closed) return;
+                                      if ("OPEN".equals(type)) {
+                                          opened = true;
+                                          main.removeCallbacks(beat);
+                                          main.postDelayed(beat, 5000);
+                                          listener.onOpen();
+                                      } else if ("ID-TAKEN".equals(type)) {
+                                          closed = true;
+                                          listener.onClosed(true);
+                                      } else {
+                                          listener.onMessage(type, src, payload);
+                                      }
+                                  }
+                              });
+                          } catch (Exception ignored) {
+                          }
+                      }
+
+                      @Override public void onClosed(WebSocket w, int code, String reason) {
+                          fail(w);
+                      }
+
+                      @Override public void onFailure(WebSocket w, Throwable t, Response r) {
+                          fail(w);
+                      }
+                  });
+              }
+
+              private void fail(final WebSocket w) {
+                  main.post(new Runnable() {
+                      @Override public void run() {
+                          if (closed || w != ws) return;
+                          closed = true;
+                          main.removeCallbacks(beat);
+                          listener.onClosed(false);
+                      }
+                  });
+              }
+
+              boolean isOpen() {
+                  return opened && !closed;
+              }
+
+              void send(String type, String dst, JSONObject payload) {
+                  try {
+                      JSONObject o = new JSONObject();
+                      o.put("type", type);
+                      o.put("dst", dst);
+                      if (payload != null) o.put("payload", payload);
+                      WebSocket w = ws;
+                      if (w != null) w.send(o.toString());
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              void close() {
+                  closed = true;
+                  main.removeCallbacks(beat);
+                  WebSocket w = ws;
+                  ws = null;
+                  if (w != null) {
+                      try { w.close(1000, "bye"); } catch (Exception ignored) { }
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/tanish/studycam/Rtc.java <<'EOF'
+          package com.tanish.studycam;
+
+          import android.content.Context;
+
+          import org.json.JSONObject;
+          import org.webrtc.DataChannel;
+          import org.webrtc.DefaultVideoDecoderFactory;
+          import org.webrtc.DefaultVideoEncoderFactory;
+          import org.webrtc.EglBase;
+          import org.webrtc.IceCandidate;
+          import org.webrtc.MediaStream;
+          import org.webrtc.PeerConnection;
+          import org.webrtc.PeerConnectionFactory;
+          import org.webrtc.RtpReceiver;
+          import org.webrtc.RtpSender;
+          import org.webrtc.RtpParameters;
+          import org.webrtc.RtpTransceiver;
+          import org.webrtc.SdpObserver;
+          import org.webrtc.SessionDescription;
+          import org.webrtc.audio.AudioDeviceModule;
+          import org.webrtc.audio.JavaAudioDeviceModule;
+
+          import java.nio.ByteBuffer;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /** Shared WebRTC setup and small helpers used by both the camera and the viewer. */
+          final class Rtc {
+              private Rtc() {}
+
+              static PeerConnectionFactory factory;
+              static EglBase egl;
+
+              static synchronized void init(Context c) {
+                  if (factory != null) return;
+                  Context app = c.getApplicationContext();
+                  PeerConnectionFactory.initialize(
+                          PeerConnectionFactory.InitializationOptions.builder(app).createInitializationOptions());
+                  egl = EglBase.create();
+                  AudioDeviceModule adm = JavaAudioDeviceModule.builder(app)
+                          .setUseHardwareAcousticEchoCanceler(true)
+                          .setUseHardwareNoiseSuppressor(true)
+                          .createAudioDeviceModule();
+                  factory = PeerConnectionFactory.builder()
+                          .setAudioDeviceModule(adm)
+                          .setVideoEncoderFactory(new DefaultVideoEncoderFactory(egl.getEglBaseContext(), true, true))
+                          .setVideoDecoderFactory(new DefaultVideoDecoderFactory(egl.getEglBaseContext()))
+                          .createPeerConnectionFactory();
+              }
+
+              static PeerConnection.RTCConfiguration config() {
+                  List<PeerConnection.IceServer> servers = new ArrayList<>();
+                  servers.add(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer());
+                  PeerConnection.RTCConfiguration c = new PeerConnection.RTCConfiguration(servers);
+                  c.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
+                  c.continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY;
+                  return c;
+              }
+
+              static JSONObject candJson(IceCandidate c, String sid) {
+                  JSONObject o = new JSONObject();
+                  try {
+                      o.put("sid", sid);
+                      o.put("mid", c.sdpMid);
+                      o.put("idx", c.sdpMLineIndex);
+                      o.put("cand", c.sdp);
+                  } catch (Exception ignored) {
+                  }
+                  return o;
+              }
+
+              static IceCandidate candFrom(JSONObject p) {
+                  return new IceCandidate(p.optString("mid"), p.optInt("idx"), p.optString("cand"));
+              }
+
+              static String text(DataChannel.Buffer b) {
+                  ByteBuffer d = b.data;
+                  byte[] by = new byte[d.remaining()];
+                  d.get(by);
+                  return new String(by, StandardCharsets.UTF_8);
+              }
+
+              static void sendText(DataChannel dc, String s) {
+                  try {
+                      if (dc != null && dc.state() == DataChannel.State.OPEN) {
+                          dc.send(new DataChannel.Buffer(ByteBuffer.wrap(s.getBytes(StandardCharsets.UTF_8)), false));
+                      }
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              /** Video quality limits that keep it smooth and light on battery: about 720p, 20 fps, 1.5 Mbps. */
+              static void tune(RtpSender sender) {
+                  try {
+                      RtpParameters p = sender.getParameters();
+                      for (RtpParameters.Encoding e : p.encodings) {
+                          e.maxBitrateBps = 1500000;
+                          e.maxFramerate = 20;
+                      }
+                      sender.setParameters(p);
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              /** PeerConnection observer with empty defaults, so each user only overrides what it needs. */
+              static class Pc implements PeerConnection.Observer {
+                  @Override public void onSignalingChange(PeerConnection.SignalingState s) { }
+                  @Override public void onIceConnectionChange(PeerConnection.IceConnectionState s) { }
+                  @Override public void onIceConnectionReceivingChange(boolean b) { }
+                  @Override public void onIceGatheringChange(PeerConnection.IceGatheringState s) { }
+                  @Override public void onIceCandidate(IceCandidate c) { }
+                  @Override public void onIceCandidatesRemoved(IceCandidate[] c) { }
+                  @Override public void onAddStream(MediaStream m) { }
+                  @Override public void onRemoveStream(MediaStream m) { }
+                  @Override public void onDataChannel(DataChannel d) { }
+                  @Override public void onRenegotiationNeeded() { }
+                  public void onAddTrack(RtpReceiver r, MediaStream[] m) { }
+                  public void onTrack(RtpTransceiver t) { }
+                  public void onConnectionChange(PeerConnection.PeerConnectionState s) { }
+              }
+
+              static class Sdp implements SdpObserver {
+                  @Override public void onCreateSuccess(SessionDescription d) { }
+                  @Override public void onSetSuccess() { }
+                  @Override public void onCreateFailure(String e) { }
+                  @Override public void onSetFailure(String e) { }
+              }
+
+              static class Dc implements DataChannel.Observer {
+                  @Override public void onBufferedAmountChange(long l) { }
+                  @Override public void onStateChange() { }
+                  @Override public void onMessage(DataChannel.Buffer b) { }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/tanish/studycam/CamEngine.java <<'EOF'
+          package com.tanish.studycam;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.hardware.Sensor;
+          import android.hardware.SensorEvent;
+          import android.hardware.SensorEventListener;
+          import android.hardware.SensorManager;
+          import android.os.Handler;
+          import android.os.Looper;
+
+          import org.json.JSONObject;
+          import org.webrtc.AudioSource;
+          import org.webrtc.AudioTrack;
+          import org.webrtc.Camera2Enumerator;
+          import org.webrtc.CameraVideoCapturer;
+          import org.webrtc.DataChannel;
+          import org.webrtc.IceCandidate;
+          import org.webrtc.MediaConstraints;
+          import org.webrtc.PeerConnection;
+          import org.webrtc.RtpSender;
+          import org.webrtc.SessionDescription;
+          import org.webrtc.SurfaceTextureHelper;
+          import org.webrtc.VideoFrame;
+          import org.webrtc.VideoSink;
+          import org.webrtc.VideoSource;
+          import org.webrtc.VideoTrack;
+
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.List;
+
+          /** Everything the study phone does: wait for mom, send video, track pick-ups and study time. Runs inside CamService. */
+          final class CamEngine {
+
+              /** Lets the screen preview attach and detach without touching the video track. */
+              static final class Proxy implements VideoSink {
+                  volatile VideoSink target;
+                  @Override public void onFrame(VideoFrame f) {
+                      VideoSink t = target;
+                      if (t != null) t.onFrame(f);
+                  }
+              }
+
+              final Context ctx;
+              final Handler main = new Handler(Looper.getMainLooper());
+              final Proxy preview = new Proxy();
+              final Motion motion = new Motion();
+
+              private Signal sig;
+              private String camId;
+              private boolean running = false;
+
+              private PeerConnection pc;
+              private DataChannel dc;
+              private String sid;
+              private String viewerId;
+              private boolean remoteSet = false;
+              private final List<IceCandidate> pending = new ArrayList<>();
+
+              private VideoSource vsrc;
+              private VideoTrack vtrack;
+              private AudioSource asrc;
+              private AudioTrack atrack;
+              private CameraVideoCapturer cap;
+              private SurfaceTextureHelper sth;
+              private String capName;
+
+              private final List<String> backs = new ArrayList<>();
+              private String front;
+              private int lensIdx = 0;
+              /** 0 = automatic, 1 = always back camera, 2 = always front camera */
+              int mode = 0;
+
+              private long breakUntil = 0;
+              private boolean replying = false;
+              private boolean momTalking = false;
+              private long studied = 0;
+              private int pickups = 0;
+              private String statsDay = "";
+
+              private SensorManager sm;
+              private double[] gEst = null;
+
+              CamEngine(Context c) {
+                  ctx = c.getApplicationContext();
+              }
+
+              /* ---------------- lifecycle ---------------- */
+
+              void start() {
+                  Rtc.init(ctx);
+                  String secret = Util.prefs(ctx).getString("secret", "");
+                  camId = Util.camId(secret);
+                  try {
+                      Camera2Enumerator en = new Camera2Enumerator(ctx);
+                      for (String n : en.getDeviceNames()) {
+                          if (en.isBackFacing(n)) backs.add(n);
+                          else if (en.isFrontFacing(n) && front == null) front = n;
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  vsrc = Rtc.factory.createVideoSource(false);
+                  vtrack = Rtc.factory.createVideoTrack("v", vsrc);
+                  vtrack.addSink(preview);
+                  asrc = Rtc.factory.createAudioSource(new MediaConstraints());
+                  atrack = Rtc.factory.createAudioTrack("a", asrc);
+                  atrack.setEnabled(false);
+                  loadStats();
+                  running = true;
+                  startSensor();
+                  connectSignal();
+                  main.postDelayed(tick, 1000);
+              }
+
+              void stop() {
+                  running = false;
+                  main.removeCallbacksAndMessages(null);
+                  endSession();
+                  if (sig != null) sig.close();
+                  if (sm != null) sm.unregisterListener(sensorListener);
+                  saveStats();
+                  try { vtrack.removeSink(preview); } catch (Exception ignored) { }
+                  try { vtrack.dispose(); } catch (Exception ignored) { }
+                  try { vsrc.dispose(); } catch (Exception ignored) { }
+                  try { atrack.dispose(); } catch (Exception ignored) { }
+                  try { asrc.dispose(); } catch (Exception ignored) { }
+              }
+
+              /* ---------------- signalling ---------------- */
+
+              private void connectSignal() {
+                  if (!running) return;
+                  sig = new Signal(camId, new Signal.Listener() {
+                      @Override public void onOpen() { }
+                      @Override public void onMessage(String type, String src, JSONObject p) { handle(type, src, p); }
+                      @Override public void onClosed(boolean idTaken) {
+                          if (!running) return;
+                          main.postDelayed(new Runnable() {
+                              @Override public void run() { connectSignal(); }
+                          }, idTaken ? 4000 : 3000);
+                      }
+                  });
+                  sig.connect();
+              }
+
+              private void handle(String type, String src, JSONObject p) {
+                  if ("OFFER".equals(type) && p != null) onOffer(src, p);
+                  else if ("CANDIDATE".equals(type) && p != null) onCandidate(src, p);
+                  else if ("LEAVE".equals(type)) { if (src.equals(viewerId)) endSession(); }
+              }
+
+              /* ---------------- one viewing session ---------------- */
+
+              private void onOffer(String src, JSONObject p) {
+                  endSession();
+                  viewerId = src;
+                  sid = p.optString("sid");
+                  final String mySid = sid;
+                  remoteSet = false;
+                  pending.clear();
+                  momTalking = false;
+                  Util.speaker(ctx, true);
+                  startCapture();
+
+                  PeerConnection npc = Rtc.factory.createPeerConnection(Rtc.config(), new Rtc.Pc() {
+                      @Override public void onIceCandidate(final IceCandidate c) {
+                          main.post(new Runnable() {
+                              @Override public void run() {
+                                  if (mySid.equals(sid) && viewerId != null && sig != null) {
+                                      sig.send("CANDIDATE", viewerId, Rtc.candJson(c, mySid));
+                                  }
+                              }
+                          });
+                      }
+                      @Override public void onDataChannel(final DataChannel ch) {
+                          main.post(new Runnable() {
+                              @Override public void run() {
+                                  if (!mySid.equals(sid)) return;
+                                  dc = ch;
+                                  ch.registerObserver(new Rtc.Dc() {
+                                      @Override public void onMessage(DataChannel.Buffer b) {
+                                          final String t = Rtc.text(b);
+                                          main.post(new Runnable() {
+                                              @Override public void run() { handleData(t); }
+                                          });
+                                      }
+                                      @Override public void onStateChange() {
+                                          main.post(new Runnable() {
+                                              @Override public void run() {
+                                                  if (mySid.equals(sid)) sendStatus();
+                                              }
+                                          });
+                                      }
+                                  });
+                              }
+                          });
+                      }
+                      @Override public void onIceConnectionChange(final PeerConnection.IceConnectionState s) {
+                          main.post(new Runnable() {
+                              @Override public void run() { iceState(s, mySid); }
+                          });
+                      }
+                  });
+                  if (npc == null) { endSession(); return; }
+                  pc = npc;
+
+                  // if the connection never comes up, give up after 20 seconds
+                  main.postDelayed(new Runnable() {
+                      @Override public void run() {
+                          if (mySid.equals(sid) && pc != null) {
+                              PeerConnection.IceConnectionState s = pc.iceConnectionState();
+                              if (s != PeerConnection.IceConnectionState.CONNECTED && s != PeerConnection.IceConnectionState.COMPLETED) {
+                                  endSession();
+                              }
+                          }
+                      }
+                  }, 20000);
+
+                  pc.setRemoteDescription(new Rtc.Sdp() {
+                      @Override public void onSetSuccess() {
+                          main.post(new Runnable() {
+                              @Override public void run() { afterRemote(mySid); }
+                          });
+                      }
+                      @Override public void onSetFailure(String e) {
+                          main.post(new Runnable() {
+                              @Override public void run() { if (mySid.equals(sid)) endSession(); }
+                          });
+                      }
+                  }, new SessionDescription(SessionDescription.Type.OFFER, p.optString("sdp")));
+              }
+
+              private void afterRemote(final String mySid) {
+                  if (!mySid.equals(sid) || pc == null) return;
+                  remoteSet = true;
+                  RtpSender vs = pc.addTrack(vtrack, Collections.singletonList("sc"));
+                  Rtc.tune(vs);
+                  pc.addTrack(atrack, Collections.singletonList("sc"));
+                  for (IceCandidate c : pending) pc.addIceCandidate(c);
+                  pending.clear();
+                  pc.createAnswer(new Rtc.Sdp() {
+                      @Override public void onCreateSuccess(final SessionDescription d) {
+                          main.post(new Runnable() {
+                              @Override public void run() {
+                                  if (!mySid.equals(sid) || pc == null) return;
+                                  pc.setLocalDescription(new Rtc.Sdp(), d);
+                                  try {
+                                      JSONObject a = new JSONObject();
+                                      a.put("sid", mySid);
+                                      a.put("sdp", d.description);
+                                      if (sig != null && viewerId != null) sig.send("ANSWER", viewerId, a);
+                                  } catch (Exception ignored) {
+                                  }
+                              }
+                          });
+                      }
+                      @Override public void onCreateFailure(String e) {
+                          main.post(new Runnable() {
+                              @Override public void run() { if (mySid.equals(sid)) endSession(); }
+                          });
+                      }
+                  }, new MediaConstraints());
+              }
+
+              private void onCandidate(String src, JSONObject p) {
+                  if (viewerId == null || !src.equals(viewerId) || !p.optString("sid").equals(sid)) return;
+                  IceCandidate c = Rtc.candFrom(p);
+                  if (remoteSet && pc != null) pc.addIceCandidate(c);
+                  else pending.add(c);
+              }
+
+              private void iceState(PeerConnection.IceConnectionState s, final String mySid) {
+                  if (!mySid.equals(sid)) return;
+                  if (s == PeerConnection.IceConnectionState.FAILED || s == PeerConnection.IceConnectionState.CLOSED) {
+                      endSession();
+                  } else if (s == PeerConnection.IceConnectionState.DISCONNECTED) {
+                      main.postDelayed(new Runnable() {
+                          @Override public void run() {
+                              if (mySid.equals(sid) && pc != null
+                                      && pc.iceConnectionState() == PeerConnection.IceConnectionState.DISCONNECTED) {
+                                  endSession();
+                              }
+                          }
+                      }, 6000);
+                  }
+              }
+
+              private void handleData(String t) {
+                  try {
+                      JSONObject o = new JSONObject(t);
+                      if ("talk".equals(o.optString("t"))) momTalking = o.optBoolean("on");
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              void endSession() {
+                  if (dc != null) {
+                      try { dc.unregisterObserver(); } catch (Exception ignored) { }
+                      try { dc.close(); } catch (Exception ignored) { }
+                      try { dc.dispose(); } catch (Exception ignored) { }
+                      dc = null;
+                  }
+                  if (pc != null) {
+                      try { pc.close(); } catch (Exception ignored) { }
+                      try { pc.dispose(); } catch (Exception ignored) { }
+                      pc = null;
+                  }
+                  boolean was = viewerId != null;
+                  sid = null;
+                  viewerId = null;
+                  remoteSet = false;
+                  pending.clear();
+                  replying = false;
+                  momTalking = false;
+                  if (atrack != null) atrack.setEnabled(false);
+                  stopCapture();
+                  if (was) Util.speaker(ctx, false);
+              }
+
+              boolean hasViewer() {
+                  return viewerId != null;
+              }
+
+              /* ---------------- camera ---------------- */
+
+              private boolean wantFront() {
+                  return mode == 2 || (mode == 0 && motion.picked);
+              }
+
+              private String desiredCam() {
+                  if (wantFront() && front != null) return front;
+                  if (!backs.isEmpty()) return backs.get(lensIdx % backs.size());
+                  return front;
+              }
+
+              private void startCapture() {
+                  if (cap != null) return;
+                  String name = desiredCam();
+                  if (name != null) openCap(name);
+              }
+
+              private void openCap(String name) {
+                  try {
+                      Camera2Enumerator en = new Camera2Enumerator(ctx);
+                      cap = en.createCapturer(name, null);
+                      if (cap == null) return;
+                      sth = SurfaceTextureHelper.create("cap", Rtc.egl.getEglBaseContext());
+                      cap.initialize(sth, ctx, vsrc.getCapturerObserver());
+                      cap.startCapture(1280, 720, 20);
+                      capName = name;
+                  } catch (Exception e) {
+                      cap = null;
+                  }
+              }
+
+              private void stopCapture() {
+                  if (cap == null) return;
+                  try { cap.stopCapture(); } catch (Exception ignored) { }
+                  try { cap.dispose(); } catch (Exception ignored) { }
+                  cap = null;
+                  if (sth != null) {
+                      try { sth.dispose(); } catch (Exception ignored) { }
+                      sth = null;
+                  }
+                  capName = null;
+              }
+
+              private void applyCamera() {
+                  if (cap == null) return;
+                  String want = desiredCam();
+                  if (want != null && !want.equals(capName)) {
+                      stopCapture();
+                      openCap(want);
+                  }
+              }
+
+              /* ---------------- motion ---------------- */
+
+              private final SensorEventListener sensorListener = new SensorEventListener() {
+                  @Override public void onSensorChanged(SensorEvent e) {
+                      double[] v = new double[]{e.values[0], e.values[1], e.values[2]};
+                      if (gEst == null) gEst = new double[]{v[0], v[1], v[2]};
+                      else for (int i = 0; i < 3; i++) gEst[i] = gEst[i] * 0.98 + v[i] * 0.02;
+                      if (mode != 0) return;
+                      double dx = v[0] - gEst[0], dy = v[1] - gEst[1], dz = v[2] - gEst[2];
+                      double lin = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                      int ev = motion.step(lin, v, System.currentTimeMillis());
+                      if (ev == 1) {
+                          pickups++;
+                          saveStats();
+                          applyCamera();
+                          sendStatus();
+                      } else if (ev == 2) {
+                          applyCamera();
+                          sendStatus();
+                      }
+                  }
+                  @Override public void onAccuracyChanged(Sensor s, int a) { }
+              };
+
+              private void startSensor() {
+                  try {
+                      sm = (SensorManager) ctx.getSystemService(Context.SENSOR_SERVICE);
+                      Sensor acc = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+                      if (acc != null) sm.registerListener(sensorListener, acc, SensorManager.SENSOR_DELAY_GAME, main);
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              /* ---------------- status, stats, buttons ---------------- */
+
+              String status() {
+                  if (breakUntil > System.currentTimeMillis()) return "break";
+                  if (wantFront()) return "picked";
+                  return "studying";
+              }
+
+              private void sendStatus() {
+                  if (dc == null) return;
+                  try {
+                      JSONObject o = new JSONObject();
+                      o.put("t", "s");
+                      o.put("status", status());
+                      o.put("breakUntil", breakUntil > System.currentTimeMillis() ? breakUntil : 0);
+                      o.put("studied", studied);
+                      o.put("pickups", pickups);
+                      Rtc.sendText(dc, o.toString());
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              private void loadStats() {
+                  SharedPreferences p = Util.prefs(ctx);
+                  statsDay = p.getString("day", "");
+                  if (Util.today().equals(statsDay)) {
+                      studied = p.getLong("studied", 0);
+                      pickups = p.getInt("pickups", 0);
+                  } else {
+                      statsDay = Util.today();
+                      studied = 0;
+                      pickups = 0;
+                  }
+              }
+
+              private void saveStats() {
+                  Util.prefs(ctx).edit().putString("day", statsDay).putLong("studied", studied).putInt("pickups", pickups).apply();
+              }
+
+              private final Runnable tick = new Runnable() {
+                  int n = 0;
+                  @Override public void run() {
+                      if (!running) return;
+                      n++;
+                      String t = Util.today();
+                      if (!t.equals(statsDay)) { statsDay = t; studied = 0; pickups = 0; }
+                      if (breakUntil != 0 && breakUntil <= System.currentTimeMillis()) breakUntil = 0;
+                      if ("studying".equals(status())) studied++;
+                      if (n % 10 == 0) saveStats();
+                      if (n % 2 == 0) sendStatus();
+                      main.postDelayed(this, 1000);
+                  }
+              };
+
+              void setBreak(int minutes) {
+                  breakUntil = minutes > 0 ? System.currentTimeMillis() + minutes * 60000L : 0;
+                  sendStatus();
+              }
+
+              void setMode(int m) {
+                  mode = m;
+                  if (m != 2) motion.saveSpot();
+                  applyCamera();
+                  sendStatus();
+              }
+
+              void nextLens() {
+                  if (backs.size() > 1) {
+                      lensIdx = (lensIdx + 1) % backs.size();
+                      applyCamera();
+                  }
+              }
+
+              void recalibrate() {
+                  motion.saveSpot();
+                  applyCamera();
+                  sendStatus();
+              }
+
+              void setReply(boolean on) {
+                  replying = on && viewerId != null;
+                  if (atrack != null) atrack.setEnabled(replying);
+                  try {
+                      JSONObject o = new JSONObject();
+                      o.put("t", "reply");
+                      o.put("on", replying);
+                      Rtc.sendText(dc, o.toString());
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              String lensLabel() {
+                  if (backs.isEmpty()) return "no back camera found";
+                  return "back lens " + ((lensIdx % backs.size()) + 1) + " of " + backs.size() + " (id " + backs.get(lensIdx % backs.size()) + ")";
+              }
+
+              String uiStatus() {
+                  String s = status();
+                  String line1 = !running ? "Stopped"
+                          : "break".equals(s) ? "On a break until " + Util.clock(breakUntil)
+                          : "picked".equals(s) ? "Front camera on (phone picked up)"
+                          : "Studying";
+                  String watch = hasViewer() ? "Mom is watching" + (momTalking ? " and speaking" : "") : "Nobody watching (camera idle, saving battery)";
+                  String modeTxt = mode == 0 ? "Camera: Auto" : mode == 1 ? "Camera: Back" : "Camera: Front";
+                  return line1 + "\n" + watch + "\n" + modeTxt + ", " + lensLabel()
+                          + "\nStudied today: " + Util.dur(studied) + "   Pick-ups: " + pickups;
+              }
+
+              int modeValue() { return mode; }
+          }
+          EOF
+          cat > app/src/main/java/com/tanish/studycam/CamService.java <<'EOF'
+          package com.tanish.studycam;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.net.wifi.WifiManager;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+
+          /** Keeps the study camera alive in the background, even with the screen off. */
+          public class CamService extends Service {
+              static final String ACTION_STOP = "com.tanish.studycam.STOP";
+              static volatile CamEngine engine;
+
+              private PowerManager.WakeLock wake;
+              private WifiManager.WifiLock wifi;
+
+              @Override public IBinder onBind(Intent i) {
+                  return null;
+              }
+
+              @Override public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  startAsForeground();
+                  if (engine == null) {
+                      engine = new CamEngine(this);
+                      engine.start();
+                  }
+                  try {
+                      if (wake == null) {
+                          PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                          wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "studycam:cam");
+                          wake.acquire();
+                      }
+                      if (wifi == null) {
+                          WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                          wifi = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "studycam:wifi");
+                          wifi.acquire();
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  return START_STICKY;
+              }
+
+              private void startAsForeground() {
+                  NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      nm.createNotificationChannel(new NotificationChannel("cam", "Study Cam", NotificationManager.IMPORTANCE_LOW));
+                  }
+                  Intent open = new Intent(this, CamActivity.class);
+                  PendingIntent po = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  Intent stop = new Intent(this, CamService.class).setAction(ACTION_STOP);
+                  PendingIntent ps = PendingIntent.getService(this, 1, stop, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, "cam") : new Notification.Builder(this);
+                  b.setContentTitle("Study Cam is on")
+                          .setContentText("Tap to open. Your phone is ready to be watched.")
+                          .setSmallIcon(android.R.drawable.ic_menu_camera)
+                          .setContentIntent(po)
+                          .setOngoing(true)
+                          .addAction(new Notification.Action.Builder(null, "Stop", ps).build());
+                  Notification n = b.build();
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      // 64 = camera, 128 = microphone
+                      startForeground(11, n, 64 | 128);
+                  } else {
+                      startForeground(11, n);
+                  }
+              }
+
+              @Override public void onDestroy() {
+                  CamEngine e = engine;
+                  engine = null;
+                  if (e != null) e.stop();
+                  try { if (wake != null && wake.isHeld()) wake.release(); } catch (Exception ignored) { }
+                  try { if (wifi != null && wifi.isHeld()) wifi.release(); } catch (Exception ignored) { }
+                  wake = null;
+                  wifi = null;
+                  super.onDestroy();
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/tanish/studycam/ViewerEngine.java <<'EOF'
+          package com.tanish.studycam;
+
+          import android.content.Context;
+          import android.os.Handler;
+          import android.os.Looper;
+
+          import org.json.JSONObject;
+          import org.webrtc.AudioSource;
+          import org.webrtc.AudioTrack;
+          import org.webrtc.DataChannel;
+          import org.webrtc.IceCandidate;
+          import org.webrtc.MediaConstraints;
+          import org.webrtc.MediaStream;
+          import org.webrtc.MediaStreamTrack;
+          import org.webrtc.PeerConnection;
+          import org.webrtc.RtpReceiver;
+          import org.webrtc.RtpTransceiver;
+          import org.webrtc.SessionDescription;
+          import org.webrtc.VideoTrack;
+
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.List;
+
+          /** Mom's side: connects to the study phone, receives video and status, and sends her voice. */
+          final class ViewerEngine {
+
+              interface UI {
+                  void connecting();
+                  void offline();
+                  void live(JSONObject status, boolean stale);
+                  void reply(boolean on);
+                  void video(VideoTrack t);
+              }
+
+              private final Context ctx;
+              private final UI ui;
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private final String camId;
+
+              private Signal sig;
+              private PeerConnection pc;
+              private DataChannel dc;
+              private String sid;
+              private boolean remoteSet = false;
+              private final List<IceCandidate> pending = new ArrayList<>();
+              private AudioSource asrc;
+              private AudioTrack atrack;
+              private boolean active = false;
+              private boolean connected = false;
+              private long lastMsg = 0;
+              private JSONObject lastStatus;
+              private int attempt = 0;
+
+              ViewerEngine(Context c, String secret, UI ui) {
+                  this.ctx = c.getApplicationContext();
+                  this.ui = ui;
+                  this.camId = Util.camId(secret);
+              }
+
+              void connect() {
+                  close();
+                  Rtc.init(ctx);
+                  active = true;
+                  attempt++;
+                  final int myAttempt = attempt;
+                  ui.connecting();
+                  if (asrc == null) {
+                      asrc = Rtc.factory.createAudioSource(new MediaConstraints());
+                      atrack = Rtc.factory.createAudioTrack("a", asrc);
+                  }
+                  atrack.setEnabled(false);
+                  sig = new Signal("scv-" + Util.randomId(10), new Signal.Listener() {
+                      @Override public void onOpen() { startOffer(myAttempt); }
+                      @Override public void onMessage(String type, String src, JSONObject p) { handle(type, src, p, myAttempt); }
+                      @Override public void onClosed(boolean idTaken) {
+                          if (myAttempt == attempt && active) goOffline();
+                      }
+                  });
+                  sig.connect();
+                  // if the study phone does not answer in 10 seconds, it is not running
+                  main.postDelayed(new Runnable() {
+                      @Override public void run() {
+                          if (myAttempt == attempt && active && !connected) goOffline();
+                      }
+                  }, 10000);
+                  main.postDelayed(watchdog, 1000);
+              }
+
+              private final Runnable watchdog = new Runnable() {
+                  @Override public void run() {
+                      if (!active) return;
+                      if (connected && lastStatus != null) {
+                          ui.live(lastStatus, System.currentTimeMillis() - lastMsg > 8000);
+                      }
+                      main.postDelayed(this, 1000);
+                  }
+              };
+
+              private void goOffline() {
+                  int a = attempt;
+                  closeSession();
+                  if (sig != null) sig.close();
+                  sig = null;
+                  connected = false;
+                  ui.offline();
+              }
+
+              boolean isActive() {
+                  return active;
+              }
+
+              private void startOffer(final int myAttempt) {
+                  if (myAttempt != attempt || !active) return;
+                  sid = Util.randomId(10);
+                  final String mySid = sid;
+                  remoteSet = false;
+                  pending.clear();
+                  Util.speaker(ctx, true);
+                  pc = Rtc.factory.createPeerConnection(Rtc.config(), new Rtc.Pc() {
+                      @Override public void onIceCandidate(final IceCandidate c) {
+                          main.post(new Runnable() {
+                              @Override public void run() {
+                                  if (mySid.equals(sid) && sig != null) sig.send("CANDIDATE", camId, Rtc.candJson(c, mySid));
+                              }
+                          });
+                      }
+                      @Override public void onIceConnectionChange(final PeerConnection.IceConnectionState s) {
+                          main.post(new Runnable() {
+                              @Override public void run() {
+                                  if (!mySid.equals(sid)) return;
+                                  if (s == PeerConnection.IceConnectionState.FAILED || s == PeerConnection.IceConnectionState.CLOSED) {
+                                      goOffline();
+                                  } else if (s == PeerConnection.IceConnectionState.DISCONNECTED) {
+                                      main.postDelayed(new Runnable() {
+                                          @Override public void run() {
+                                              if (mySid.equals(sid) && pc != null
+                                                      && pc.iceConnectionState() == PeerConnection.IceConnectionState.DISCONNECTED) {
+                                                  goOffline();
+                                              }
+                                          }
+                                      }, 6000);
+                                  }
+                              }
+                          });
+                      }
+                      public void onTrack(final RtpTransceiver t) {
+                          main.post(new Runnable() {
+                              @Override public void run() { gotTrack(t.getReceiver(), mySid); }
+                          });
+                      }
+                      public void onAddTrack(final RtpReceiver r, MediaStream[] ms) {
+                          main.post(new Runnable() {
+                              @Override public void run() { gotTrack(r, mySid); }
+                          });
+                      }
+                  });
+                  if (pc == null) { goOffline(); return; }
+
+                  DataChannel.Init init = new DataChannel.Init();
+                  dc = pc.createDataChannel("d", init);
+                  dc.registerObserver(new Rtc.Dc() {
+                      @Override public void onMessage(DataChannel.Buffer b) {
+                          final String t = Rtc.text(b);
+                          main.post(new Runnable() {
+                              @Override public void run() { handleData(t, mySid); }
+                          });
+                      }
+                  });
+                  pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
+                          new RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY));
+                  pc.addTrack(atrack, Collections.singletonList("sv"));
+
+                  pc.createOffer(new Rtc.Sdp() {
+                      @Override public void onCreateSuccess(final SessionDescription d) {
+                          main.post(new Runnable() {
+                              @Override public void run() {
+                                  if (!mySid.equals(sid) || pc == null) return;
+                                  pc.setLocalDescription(new Rtc.Sdp(), d);
+                                  try {
+                                      JSONObject o = new JSONObject();
+                                      o.put("sid", mySid);
+                                      o.put("sdp", d.description);
+                                      if (sig != null) sig.send("OFFER", camId, o);
+                                  } catch (Exception ignored) {
+                                  }
+                              }
+                          });
+                      }
+                  }, new MediaConstraints());
+              }
+
+              private void gotTrack(RtpReceiver r, String mySid) {
+                  if (!mySid.equals(sid) || r == null) return;
+                  if (r.track() instanceof VideoTrack) {
+                      ui.video((VideoTrack) r.track());
+                  }
+              }
+
+              private void handle(String type, String src, JSONObject p, int myAttempt) {
+                  if (myAttempt != attempt || !active) return;
+                  if ("ANSWER".equals(type) && p != null && p.optString("sid").equals(sid) && pc != null) {
+                      pc.setRemoteDescription(new Rtc.Sdp() {
+                          @Override public void onSetSuccess() {
+                              main.post(new Runnable() {
+                                  @Override public void run() {
+                                      remoteSet = true;
+                                      if (pc != null) for (IceCandidate c : pending) pc.addIceCandidate(c);
+                                      pending.clear();
+                                  }
+                              });
+                          }
+                      }, new SessionDescription(SessionDescription.Type.ANSWER, p.optString("sdp")));
+                  } else if ("CANDIDATE".equals(type) && p != null && p.optString("sid").equals(sid)) {
+                      IceCandidate c = Rtc.candFrom(p);
+                      if (remoteSet && pc != null) pc.addIceCandidate(c);
+                      else pending.add(c);
+                  } else if ("EXPIRE".equals(type) || "LEAVE".equals(type)) {
+                      goOffline();
+                  }
+              }
+
+              private void handleData(String t, String mySid) {
+                  if (!mySid.equals(sid)) return;
+                  try {
+                      JSONObject o = new JSONObject(t);
+                      String k = o.optString("t");
+                      if ("s".equals(k)) {
+                          connected = true;
+                          lastMsg = System.currentTimeMillis();
+                          lastStatus = o;
+                          ui.live(o, false);
+                      } else if ("reply".equals(k)) {
+                          ui.reply(o.optBoolean("on"));
+                      }
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              void talk(boolean on) {
+                  if (atrack != null) atrack.setEnabled(on && connected);
+                  try {
+                      JSONObject o = new JSONObject();
+                      o.put("t", "talk");
+                      o.put("on", on);
+                      Rtc.sendText(dc, o.toString());
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              private void closeSession() {
+                  if (dc != null) {
+                      try { dc.unregisterObserver(); } catch (Exception ignored) { }
+                      try { dc.close(); } catch (Exception ignored) { }
+                      try { dc.dispose(); } catch (Exception ignored) { }
+                      dc = null;
+                  }
+                  if (pc != null) {
+                      try { pc.close(); } catch (Exception ignored) { }
+                      try { pc.dispose(); } catch (Exception ignored) { }
+                      pc = null;
+                  }
+                  if (atrack != null) atrack.setEnabled(false);
+                  sid = null;
+                  remoteSet = false;
+                  pending.clear();
+                  Util.speaker(ctx, false);
+              }
+
+              void close() {
+                  boolean wasActive = active;
+                  active = false;
+                  attempt++;
+                  main.removeCallbacksAndMessages(null);
+                  if (sig != null) {
+                      if (wasActive) sig.send("LEAVE", camId, null);
+                      sig.close();
+                      sig = null;
+                  }
+                  closeSession();
+                  connected = false;
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/tanish/studycam/Ui.java <<'EOF'
+          package com.tanish.studycam;
+
+          import android.content.Context;
+          import android.graphics.Color;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.TextView;
+
+          /** Small helpers for building screens in code. */
+          final class Ui {
+              private Ui() {}
+
+              static final int BG = 0xFF0B0D12;
+              static final int FG = 0xFFE8EBF2;
+              static final int MUTED = 0xFF9AA3B8;
+
+              static int dp(Context c, int v) {
+                  return (int) (v * c.getResources().getDisplayMetrics().density + 0.5f);
+              }
+
+              static Button btn(Context c, String t, View.OnClickListener l) {
+                  Button b = new Button(c);
+                  b.setText(t);
+                  b.setAllCaps(false);
+                  if (l != null) b.setOnClickListener(l);
+                  return b;
+              }
+
+              static TextView text(Context c, String t, int sp, int color) {
+                  TextView v = new TextView(c);
+                  v.setText(t);
+                  v.setTextSize(sp);
+                  v.setTextColor(color);
+                  return v;
+              }
+
+              static int pill(boolean good) {
+                  return good ? Color.parseColor("#5BE08A") : Color.parseColor("#FFD166");
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/tanish/studycam/MainActivity.java <<'EOF'
+          package com.tanish.studycam;
+
+          import android.app.Activity;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          /** First screen: choose which phone this is. After that the app opens straight into the right screen. */
+          public class MainActivity extends Activity {
+
+              private LinearLayout root;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  SharedPreferences p = Util.prefs(this);
+                  String role = p.getString("role", "");
+                  String secret = p.getString("secret", "");
+                  if ("cam".equals(role) && secret.length() == 12) {
+                      startActivity(new Intent(this, CamActivity.class));
+                      finish();
+                      return;
+                  }
+                  if ("view".equals(role) && secret.length() == 12) {
+                      startActivity(new Intent(this, ViewerActivity.class));
+                      finish();
+                      return;
+                  }
+                  root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setGravity(Gravity.CENTER);
+                  root.setBackgroundColor(Ui.BG);
+                  int pad = Ui.dp(this, 24);
+                  root.setPadding(pad, pad, pad, pad);
+                  setContentView(root);
+                  showChooser();
+              }
+
+              private void showChooser() {
+                  root.removeAllViews();
+                  root.addView(Ui.text(this, "Study Cam", 26, Ui.FG));
+                  TextView sub = Ui.text(this, "Which phone is this?", 16, Ui.MUTED);
+                  sub.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 20));
+                  root.addView(sub);
+                  root.addView(Ui.btn(this, "This is MY phone (the study camera)", new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          Util.prefs(MainActivity.this).edit().putString("role", "cam").putString("secret", Util.newSecret()).apply();
+                          startActivity(new Intent(MainActivity.this, CamActivity.class));
+                          finish();
+                      }
+                  }));
+                  root.addView(Ui.btn(this, "This is MOM's phone (the viewer)", new View.OnClickListener() {
+                      @Override public void onClick(View v) { showPairing(); }
+                  }));
+              }
+
+              private void showPairing() {
+                  root.removeAllViews();
+                  root.addView(Ui.text(this, "Connect to his phone", 22, Ui.FG));
+                  TextView sub = Ui.text(this, "On his phone, the Study Cam screen shows a code like abcd-efgh-ijkl. Copy it, then paste it here. You only do this once.", 15, Ui.MUTED);
+                  sub.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 16));
+                  root.addView(sub);
+                  final EditText code = new EditText(this);
+                  code.setHint("abcd-efgh-ijkl");
+                  code.setTextColor(Ui.FG);
+                  code.setHintTextColor(Ui.MUTED);
+                  code.setSingleLine(true);
+                  root.addView(code);
+                  root.addView(Ui.btn(this, "Paste from clipboard", new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                          if (cm != null && cm.hasPrimaryClip() && cm.getPrimaryClip().getItemCount() > 0) {
+                              CharSequence t = cm.getPrimaryClip().getItemAt(0).coerceToText(MainActivity.this);
+                              code.setText(t == null ? "" : t.toString());
+                          }
+                      }
+                  }));
+                  root.addView(Ui.btn(this, "Connect", new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          String s = Util.clean(code.getText().toString());
+                          // the message he shares contains words too, so keep only the last 12 letters and digits of a code-like token
+                          if (s.length() > 12) s = s.substring(s.length() - 12);
+                          if (s.length() != 12) {
+                              Toast.makeText(MainActivity.this, "That code looks wrong. It has 12 letters and numbers.", Toast.LENGTH_LONG).show();
+                              return;
+                          }
+                          Util.prefs(MainActivity.this).edit().putString("role", "view").putString("secret", s).apply();
+                          startActivity(new Intent(MainActivity.this, ViewerActivity.class));
+                          finish();
+                      }
+                  }));
+                  root.addView(Ui.btn(this, "Back", new View.OnClickListener() {
+                      @Override public void onClick(View v) { showChooser(); }
+                  }));
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/tanish/studycam/CamActivity.java <<'EOF'
+          package com.tanish.studycam;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.DialogInterface;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          import org.webrtc.RendererCommon;
+          import org.webrtc.SurfaceViewRenderer;
+
+          /** The study phone's control screen. The real work happens in CamService, so it keeps going when this screen closes. */
+          public class CamActivity extends Activity {
+
+              private SurfaceViewRenderer preview;
+              private TextView status;
+              private Button startStop, modeBtn, replyBtn;
+              private final Handler h = new Handler(Looper.getMainLooper());
+              private String secret;
+
+              private final Runnable refresh = new Runnable() {
+                  @Override public void run() {
+                      CamEngine e = CamService.engine;
+                      if (e != null) {
+                          e.preview.target = preview;
+                          status.setText(e.uiStatus());
+                          startStop.setText("Stop casting");
+                          modeBtn.setText(e.mode == 0 ? "Camera: Auto" : e.mode == 1 ? "Camera: Back" : "Camera: Front");
+                      } else {
+                          status.setText("Casting is OFF.\nYour mom's screen shows \"He is not studying\".");
+                          startStop.setText("Start casting");
+                          modeBtn.setText("Camera: Auto");
+                      }
+                      h.postDelayed(this, 1000);
+                  }
+              };
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  secret = Util.prefs(this).getString("secret", "");
+                  if (secret.length() != 12) {
+                      startActivity(new Intent(this, MainActivity.class));
+                      finish();
+                      return;
+                  }
+                  Rtc.init(this);
+
+                  ScrollView sv = new ScrollView(this);
+                  sv.setBackgroundColor(Ui.BG);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  int pad = Ui.dp(this, 16);
+                  root.setPadding(pad, pad, pad, pad);
+                  sv.addView(root);
+                  setContentView(sv);
+
+                  root.addView(Ui.text(this, "Study Cam: camera", 22, Ui.FG));
+                  TextView code = Ui.text(this, "Code for your mom's phone:  " + Util.pretty(secret), 16, Ui.FG);
+                  code.setPadding(0, Ui.dp(this, 8), 0, 0);
+                  root.addView(code);
+                  root.addView(Ui.btn(this, "Share code with mom", new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          Intent s = new Intent(Intent.ACTION_SEND);
+                          s.setType("text/plain");
+                          s.putExtra(Intent.EXTRA_TEXT, "Study Cam code: " + Util.pretty(secret));
+                          startActivity(Intent.createChooser(s, "Send the code"));
+                      }
+                  }));
+
+                  preview = new SurfaceViewRenderer(this);
+                  preview.init(Rtc.egl.getEglBaseContext(), null);
+                  preview.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT);
+                  preview.setEnableHardwareScaler(true);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 220));
+                  lp.topMargin = Ui.dp(this, 10);
+                  root.addView(preview, lp);
+
+                  status = Ui.text(this, "", 15, Ui.FG);
+                  status.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 6));
+                  root.addView(status);
+
+                  startStop = Ui.btn(this, "Start casting", new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          if (CamService.engine != null) stopCasting();
+                          else startCasting();
+                      }
+                  });
+                  root.addView(startStop);
+
+                  replyBtn = Ui.btn(this, "Hold to reply to mom", null);
+                  replyBtn.setOnTouchListener(new View.OnTouchListener() {
+                      @Override public boolean onTouch(View v, MotionEvent ev) {
+                          CamEngine e = CamService.engine;
+                          int a = ev.getAction();
+                          if (a == MotionEvent.ACTION_DOWN) {
+                              if (e != null) e.setReply(true);
+                              replyBtn.setText("Speaking... (let go to stop)");
+                              return true;
+                          }
+                          if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                              if (e != null) e.setReply(false);
+                              replyBtn.setText("Hold to reply to mom");
+                              return true;
+                          }
+                          return false;
+                      }
+                  });
+                  root.addView(replyBtn);
+
+                  LinearLayout row1 = new LinearLayout(this);
+                  row1.addView(Ui.btn(this, "Break 10m", new View.OnClickListener() {
+                      @Override public void onClick(View v) { CamEngine e = CamService.engine; if (e != null) e.setBreak(10); }
+                  }));
+                  row1.addView(Ui.btn(this, "Break 20m", new View.OnClickListener() {
+                      @Override public void onClick(View v) { CamEngine e = CamService.engine; if (e != null) e.setBreak(20); }
+                  }));
+                  row1.addView(Ui.btn(this, "End break", new View.OnClickListener() {
+                      @Override public void onClick(View v) { CamEngine e = CamService.engine; if (e != null) e.setBreak(0); }
+                  }));
+                  root.addView(row1);
+
+                  modeBtn = Ui.btn(this, "Camera: Auto", new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          CamEngine e = CamService.engine;
+                          if (e != null) e.setMode((e.mode + 1) % 3);
+                      }
+                  });
+                  root.addView(modeBtn);
+                  root.addView(Ui.btn(this, "Change lens (try for the wide one)", new View.OnClickListener() {
+                      @Override public void onClick(View v) { CamEngine e = CamService.engine; if (e != null) e.nextLens(); }
+                  }));
+                  root.addView(Ui.btn(this, "Save this stand spot", new View.OnClickListener() {
+                      @Override public void onClick(View v) { CamEngine e = CamService.engine; if (e != null) e.recalibrate(); }
+                  }));
+                  root.addView(Ui.btn(this, "Let the app run in background (battery setting)", new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          try {
+                              startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                          } catch (Exception ex) {
+                              startActivity(new Intent(Settings.ACTION_SETTINGS));
+                          }
+                      }
+                  }));
+                  root.addView(Ui.btn(this, "Reset (choose phone role again)", new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          new AlertDialog.Builder(CamActivity.this)
+                                  .setMessage("This stops casting and makes a new code. Your mom will need the new code. Continue?")
+                                  .setPositiveButton("Reset", new DialogInterface.OnClickListener() {
+                                      @Override public void onClick(DialogInterface d, int w) {
+                                          stopCasting();
+                                          Util.prefs(CamActivity.this).edit().clear().apply();
+                                          startActivity(new Intent(CamActivity.this, MainActivity.class));
+                                          finish();
+                                      }
+                                  })
+                                  .setNegativeButton("Cancel", null)
+                                  .show();
+                      }
+                  }));
+                  TextView tip = Ui.text(this, "Tip: after you tap Start casting, press the power button to turn the screen off. The camera keeps working and your mom can still watch. Keep the phone charging.", 14, Ui.MUTED);
+                  tip.setPadding(0, Ui.dp(this, 12), 0, 0);
+                  root.addView(tip);
+
+                  requestPerms();
+              }
+
+              private boolean hasPerms() {
+                  return checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                          && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+              }
+
+              private void requestPerms() {
+                  if (hasPerms() && (Build.VERSION.SDK_INT < 33
+                          || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)) return;
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(new String[]{Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO,
+                              Manifest.permission.POST_NOTIFICATIONS}, 1);
+                  } else {
+                      requestPermissions(new String[]{Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO}, 1);
+                  }
+              }
+
+              private void startCasting() {
+                  if (!hasPerms()) {
+                      requestPerms();
+                      return;
+                  }
+                  Intent i = new Intent(this, CamService.class);
+                  if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
+                  else startService(i);
+              }
+
+              private void stopCasting() {
+                  stopService(new Intent(this, CamService.class));
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  h.post(refresh);
+              }
+
+              @Override protected void onPause() {
+                  super.onPause();
+                  h.removeCallbacks(refresh);
+                  CamEngine e = CamService.engine;
+                  if (e != null) e.preview.target = null;
+              }
+
+              @Override protected void onDestroy() {
+                  CamEngine e = CamService.engine;
+                  if (e != null) e.preview.target = null;
+                  if (preview != null) preview.release();
+                  super.onDestroy();
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/tanish/studycam/ViewerActivity.java <<'EOF'
+          package com.tanish.studycam;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.DialogInterface;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          import org.json.JSONObject;
+          import org.webrtc.RendererCommon;
+          import org.webrtc.SurfaceViewRenderer;
+          import org.webrtc.VideoTrack;
+
+          /** Mom's screen: live video, status, and a hold-to-talk button. */
+          public class ViewerActivity extends Activity implements ViewerEngine.UI {
+
+              private SurfaceViewRenderer renderer;
+              private TextView pill, replyPill, stats, offSub;
+              private View offLayer;
+              private Button talk;
+              private ViewerEngine engine;
+              private VideoTrack current;
+              private boolean resumed = false;
+              private final Handler h = new Handler(Looper.getMainLooper());
+
+              private final Runnable reconnect = new Runnable() {
+                  @Override public void run() {
+                      if (resumed && engine != null) engine.connect();
+                  }
+              };
+              private final Runnable clearAwake = new Runnable() {
+                  @Override public void run() {
+                      getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  }
+              };
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  String secret = Util.prefs(this).getString("secret", "");
+                  if (secret.length() != 12) {
+                      startActivity(new Intent(this, MainActivity.class));
+                      finish();
+                      return;
+                  }
+                  Rtc.init(this);
+                  engine = new ViewerEngine(this, secret, this);
+
+                  FrameLayout root = new FrameLayout(this);
+                  root.setBackgroundColor(0xFF000000);
+
+                  renderer = new SurfaceViewRenderer(this);
+                  renderer.init(Rtc.egl.getEglBaseContext(), null);
+                  renderer.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT);
+                  renderer.setEnableHardwareScaler(true);
+                  root.addView(renderer, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  LinearLayout top = new LinearLayout(this);
+                  top.setOrientation(LinearLayout.VERTICAL);
+                  pill = Ui.text(this, "Connecting...", 14, Ui.FG);
+                  pill.setBackgroundColor(0xAA0B0D12);
+                  pill.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+                  replyPill = Ui.text(this, "He is replying", 14, 0xFF5BE08A);
+                  replyPill.setBackgroundColor(0xAA0B0D12);
+                  replyPill.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+                  replyPill.setVisibility(View.GONE);
+                  top.addView(pill);
+                  top.addView(replyPill);
+                  FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
+                  tlp.setMargins(Ui.dp(this, 12), Ui.dp(this, 36), 0, 0);
+                  root.addView(top, tlp);
+
+                  LinearLayout bottom = new LinearLayout(this);
+                  bottom.setOrientation(LinearLayout.HORIZONTAL);
+                  bottom.setGravity(Gravity.CENTER_VERTICAL);
+                  bottom.setBackgroundColor(0x88000000);
+                  bottom.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 16));
+                  stats = Ui.text(this, "", 14, Ui.FG);
+                  bottom.addView(stats, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  talk = Ui.btn(this, "Hold to talk", null);
+                  talk.setOnTouchListener(new View.OnTouchListener() {
+                      @Override public boolean onTouch(View v, MotionEvent ev) {
+                          int a = ev.getAction();
+                          if (a == MotionEvent.ACTION_DOWN) {
+                              engine.talk(true);
+                              talk.setText("Speaking...");
+                              return true;
+                          }
+                          if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                              engine.talk(false);
+                              talk.setText("Hold to talk");
+                              return true;
+                          }
+                          return false;
+                      }
+                  });
+                  bottom.addView(talk);
+                  root.addView(bottom, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+
+                  LinearLayout off = new LinearLayout(this);
+                  off.setOrientation(LinearLayout.VERTICAL);
+                  off.setGravity(Gravity.CENTER);
+                  off.setBackgroundColor(Ui.BG);
+                  off.setPadding(Ui.dp(this, 24), Ui.dp(this, 24), Ui.dp(this, 24), Ui.dp(this, 24));
+                  TextView t = Ui.text(this, "He is not studying", 30, Ui.FG);
+                  t.setGravity(Gravity.CENTER);
+                  offSub = Ui.text(this, "", 15, Ui.MUTED);
+                  offSub.setGravity(Gravity.CENTER);
+                  offSub.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 12));
+                  TextView hint = Ui.text(this, "This screen checks again by itself. You can leave it open.", 13, Ui.MUTED);
+                  hint.setGravity(Gravity.CENTER);
+                  off.addView(t);
+                  off.addView(offSub);
+                  off.addView(hint);
+                  off.addView(Ui.btn(this, "Reset (enter a new code)", new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          new AlertDialog.Builder(ViewerActivity.this)
+                                  .setMessage("Forget the saved code and set up again?")
+                                  .setPositiveButton("Reset", new DialogInterface.OnClickListener() {
+                                      @Override public void onClick(DialogInterface d, int w) {
+                                          engine.close();
+                                          Util.prefs(ViewerActivity.this).edit().clear().apply();
+                                          startActivity(new Intent(ViewerActivity.this, MainActivity.class));
+                                          finish();
+                                      }
+                                  })
+                                  .setNegativeButton("Cancel", null)
+                                  .show();
+                      }
+                  }));
+                  offLayer = off;
+                  root.addView(off, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  setContentView(root);
+
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+                  }
+                  showLastSeen();
+              }
+
+              private void showLastSeen() {
+                  SharedPreferences p = Util.prefs(this);
+                  long at = p.getLong("last_at", 0);
+                  if (at > 0) {
+                      offSub.setText("Last seen " + Util.clock(at) + ". Studied " + Util.dur(p.getLong("last_studied", 0))
+                              + " today, picked up the phone " + p.getInt("last_pick", 0) + " times.");
+                  } else {
+                      offSub.setText("The camera is not on.");
+                  }
+              }
+
+              /* ---------------- ViewerEngine.UI ---------------- */
+
+              @Override public void connecting() {
+                  pill.setText("Connecting...");
+              }
+
+              @Override public void offline() {
+                  offLayer.setVisibility(View.VISIBLE);
+                  replyPill.setVisibility(View.GONE);
+                  showLastSeen();
+                  h.removeCallbacks(reconnect);
+                  h.postDelayed(reconnect, 5000);
+              }
+
+              @Override public void live(JSONObject s, boolean stale) {
+                  offLayer.setVisibility(View.GONE);
+                  String st = s.optString("status");
+                  if (stale) {
+                      pill.setText("Stream paused (his phone may be busy)");
+                  } else if ("break".equals(st)) {
+                      pill.setText("On a break, back at " + Util.clock(s.optLong("breakUntil")));
+                  } else if ("picked".equals(st)) {
+                      pill.setText("Phone picked up");
+                  } else {
+                      pill.setText("Studying, live");
+                  }
+                  long studied = s.optLong("studied");
+                  int picks = s.optInt("pickups");
+                  stats.setText("Studied " + Util.dur(studied) + "\nPick-ups: " + picks);
+                  if (!stale) {
+                      Util.prefs(this).edit().putLong("last_at", System.currentTimeMillis())
+                              .putLong("last_studied", studied).putInt("last_pick", picks).apply();
+                  }
+              }
+
+              @Override public void reply(boolean on) {
+                  replyPill.setVisibility(on ? View.VISIBLE : View.GONE);
+              }
+
+              @Override public void video(VideoTrack t) {
+                  if (current != null) {
+                      try { current.removeSink(renderer); } catch (Exception ignored) { }
+                  }
+                  current = t;
+                  t.addSink(renderer);
+              }
+
+              /* ---------------- lifecycle ---------------- */
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  if (engine == null) return;
+                  resumed = true;
+                  // keep her screen awake for 5 minutes only, to save her battery
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  h.removeCallbacks(clearAwake);
+                  h.postDelayed(clearAwake, 5 * 60 * 1000);
+                  engine.connect();
+              }
+
+              @Override protected void onPause() {
+                  super.onPause();
+                  resumed = false;
+                  h.removeCallbacksAndMessages(null);
+                  getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  if (engine != null) engine.close();
+                  if (current != null) {
+                      try { current.removeSink(renderer); } catch (Exception ignored) { }
+                      current = null;
+                  }
+              }
+
+              @Override protected void onDestroy() {
+                  if (renderer != null) renderer.release();
+                  super.onDestroy();
+              }
+          }
+          EOF
+
+      - name: Build
+        shell: bash
+        run: gradle assembleDebug --no-daemon --console=plain 2>&1 | tee build.log
+      - name: Save error log
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          grep -n -E "error:|FAILURE|went wrong|Caused by|warning: \[" build.log | head -60 > err.txt || true
+          tail -n 60 build.log >> err.txt
+          mkdir log && cd log && git init -q && git checkout -q -b buildlog
+          cp ../err.txt build-log.txt
+          git add . && git -c user.name=ci -c user.email=ci@example.com commit -q -m "build log"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" buildlog
+      - name: Publish the app file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "app-${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "Study Cam app ${{ github.run_number }}"
