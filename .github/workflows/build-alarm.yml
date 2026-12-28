@@ -1,0 +1,38 @@
+name: Build Wake Up app
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'alarm/**'
+      - '.github/workflows/build-alarm.yml'
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Build
+        working-directory: alarm
+        shell: bash
+        run: gradle assembleDebug --no-daemon --console=plain 2>&1 | tee build.log
+      - name: Save error log
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd alarm
+          grep -n -E "error:|FAILURE|went wrong|Caused by" build.log | head -60 > err.txt || true
+          tail -n 40 build.log >> err.txt
+          mkdir ../log && cd ../log && git init -q && git checkout -q -b buildlog-alarm
+          cp ../alarm/err.txt build-log.txt
+          git add . && git -c user.name=ci -c user.email=ci@example.com commit -q -m "build log"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" buildlog-alarm
+      - name: Publish the app file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "alarm-${{ github.run_number }}" alarm/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "Wake Up app ${{ github.run_number }}"
