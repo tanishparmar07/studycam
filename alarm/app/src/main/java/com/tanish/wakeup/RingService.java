@@ -88,7 +88,7 @@ public class RingService extends Service {
             when = Data.t12(c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE));
         }
         SharedPreferences sp = Data.sp(this);
-        String card = Deck.next(this);
+        String card = a != null ? Deck.next(this) : Deck.random(this);
         SharedPreferences.Editor ed = sp.edit();
         if (a != null) ed.putInt("rings", sp.getInt("rings", 0) + 1);
         ed.putString("ring_card", card).putString("ring_label", label).putString("ring_time", when);

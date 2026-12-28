@@ -106,6 +106,11 @@ final class Deck {
         return pick;
     }
 
+    static String random(Context c) {
+        List<String> a = all(c);
+        return a.get(new Random().nextInt(a.size()));
+    }
+
     static int remaining(Context c) {
         return read(Data.sp(c), "deck_rem").size();
     }
