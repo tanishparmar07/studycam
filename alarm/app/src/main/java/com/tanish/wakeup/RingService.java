@@ -178,26 +178,7 @@ public class RingService extends Service {
     }
 
     private Uri pick(Data.Alarm a) {
-        String s = a == null ? "" : a.sound;
-        if ("random".equals(s)) {
-            List<Uri> list = new ArrayList<>();
-            int[] types = {RingtoneManager.TYPE_ALARM, RingtoneManager.TYPE_RINGTONE};
-            for (int t : types) {
-                try {
-                    RingtoneManager rm = new RingtoneManager(this);
-                    rm.setType(t);
-                    Cursor cur = rm.getCursor();
-                    int cnt = cur.getCount();
-                    for (int i = 0; i < cnt; i++) list.add(rm.getRingtoneUri(i));
-                } catch (Exception e) {
-                    // ignore
-                }
-            }
-            if (!list.isEmpty()) return list.get(new Random().nextInt(list.size()));
-        } else if (s != null && !s.isEmpty()) {
-            return Uri.parse(s);
-        }
-        return RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+        return Snd.uri(this, a == null ? "" : a.sound);
     }
 
     private void stopSound() {

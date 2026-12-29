@@ -8,10 +8,11 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
-import android.graphics.Typeface;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.animation.LinearInterpolator;
+
+import java.util.Locale;
 
 final class HoldButton extends View {
     interface Done {
@@ -20,26 +21,46 @@ final class HoldButton extends View {
 
     private final Paint pb = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pf = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint ps = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pe = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pt = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pu = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rf = new RectF();
     private final Path clip = new Path();
     private String text;
+    private String sub = "Hold 2 seconds";
     private float prog = 0f;
     private ValueAnimator anim;
     private final Done done;
     private boolean holding = false;
-    private final long holdMs = 2000;
+    private long holdMs = 2000;
+
+    void setHoldMs(long ms) {
+        holdMs = ms;
+    }
 
     HoldButton(Context c, String text, int baseColor, int fillColor, int textColor, Done d) {
         super(c);
         this.text = text;
         this.done = d;
+        float sd = c.getResources().getDisplayMetrics().scaledDensity;
         pb.setColor(baseColor);
         pf.setColor(fillColor);
+        ps.setStyle(Paint.Style.STROKE);
+        ps.setStrokeWidth(Ui.dp(c, 1.2f));
+        ps.setColor(0xFF3A3A3A);
+        pe.setColor(0xCCFFFFFF);
+        pe.setStrokeWidth(Ui.dp(c, 2));
         pt.setColor(textColor);
         pt.setTextAlign(Paint.Align.CENTER);
-        pt.setTypeface(Typeface.DEFAULT_BOLD);
-        pt.setTextSize(c.getResources().getDisplayMetrics().scaledDensity * 16f);
+        pt.setTypeface(Ui.cond());
+        pt.setLetterSpacing(0.12f);
+        pt.setTextSize(sd * 18f);
+        pu.setColor(textColor);
+        pu.setAlpha(150);
+        pu.setTextAlign(Paint.Align.CENTER);
+        pu.setLetterSpacing(0.2f);
+        pu.setTextSize(sd * 10f);
     }
 
     void setText(String s) {
@@ -47,10 +68,15 @@ final class HoldButton extends View {
         invalidate();
     }
 
+    void setSubtitle(String s) {
+        sub = s;
+        invalidate();
+    }
+
     @Override
     protected void onMeasure(int wSpec, int hSpec) {
         int dw = Ui.dp(getContext(), 220);
-        int dh = Ui.dp(getContext(), 60);
+        int dh = Ui.dp(getContext(), 68);
         setMeasuredDimension(resolveSize(dw, wSpec), resolveSize(dh, hSpec));
     }
 
@@ -58,17 +84,28 @@ final class HoldButton extends View {
     protected void onDraw(Canvas canvas) {
         int w = getWidth();
         int h = getHeight();
+        float r = Ui.dp(getContext(), 6);
         rf.set(0, 0, w, h);
-        float r = h * 0.28f;
         canvas.drawRoundRect(rf, r, r, pb);
         canvas.save();
         clip.reset();
         clip.addRoundRect(rf, r, r, Path.Direction.CW);
         canvas.clipPath(clip);
         canvas.drawRect(0, 0, w * prog, h, pf);
+        if (prog > 0.001f && prog < 0.999f) canvas.drawLine(w * prog, 0, w * prog, h, pe);
         canvas.restore();
-        float y = h / 2f - (pt.descent() + pt.ascent()) / 2f;
-        canvas.drawText(text, w / 2f, y, pt);
+        float half = ps.getStrokeWidth() / 2f;
+        rf.set(half, half, w - half, h - half);
+        canvas.drawRoundRect(rf, r, r, ps);
+        String main = text.toUpperCase(Locale.US);
+        if (sub == null || sub.isEmpty()) {
+            float y = h / 2f - (pt.descent() + pt.ascent()) / 2f;
+            canvas.drawText(main, w / 2f, y, pt);
+        } else {
+            float y = h * 0.46f - (pt.descent() + pt.ascent()) / 2f;
+            canvas.drawText(main, w / 2f, y, pt);
+            canvas.drawText(sub.toUpperCase(Locale.US), w / 2f, h * 0.8f, pu);
+        }
     }
 
     @Override
@@ -136,7 +173,7 @@ final class HoldButton extends View {
         holding = false;
         if (anim != null) anim.cancel();
         ValueAnimator back = ValueAnimator.ofFloat(prog, 0f);
-        back.setDuration(200);
+        back.setDuration(220);
         back.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
             @Override
             public void onAnimationUpdate(ValueAnimator a) {

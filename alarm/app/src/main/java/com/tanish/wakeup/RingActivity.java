@@ -48,7 +48,6 @@ public class RingActivity extends Activity {
     private Typeface face = Typeface.DEFAULT_BOLD;
     private String quote = "";
     private String warn1 = "";
-    private String warn2 = "";
     private int W;
     private int H;
     private boolean leaving = false;
@@ -125,7 +124,6 @@ public class RingActivity extends Activity {
         timeTxt = sp.getString("ring_time", "");
         textCard = card.startsWith("t:");
         warn1 = Lines.WARN1[rnd.nextInt(Lines.WARN1.length)];
-        warn2 = Lines.WARN2[rnd.nextInt(Lines.WARN2.length)];
         root.removeAllViews();
         bg = null;
         if (textCard) {
@@ -247,8 +245,9 @@ public class RingActivity extends Activity {
             box.setBackground(Ui.rr(this, 0xB3000000, 14));
             box.setPadding(p, p, p, p);
         }
-        TextView a = Ui.tv(this, label, 22, col, true);
-        TextView t = Ui.tv(this, timeTxt, 40, col, true);
+        TextView a = Ui.label(this, label, col);
+        a.setTextSize(15);
+        TextView t = Ui.big(this, timeTxt, 64, col);
         box.addView(a);
         box.addView(t);
         return box;
@@ -280,9 +279,11 @@ public class RingActivity extends Activity {
         HoldButton stop = new HoldButton(this, "Hold to stop", 0xFF2B2B2B, Ui.RED, Color.WHITE, new HoldButton.Done() {
             @Override
             public void onDone() {
-                showWarn(1);
+                showWarn();
             }
         });
+        stop.setHoldMs(1000);
+        stop.setSubtitle("Hold 1 second");
         if (textCard) {
             View q = quoteView();
             place(q, r[0], Gravity.CENTER_HORIZONTAL, (int) (W * 0.86f), 0);
@@ -294,10 +295,10 @@ public class RingActivity extends Activity {
         }
     }
 
-    private void showWarn(final int s) {
+    private void showWarn() {
         overlay.removeAllViews();
         int[] r = regions();
-        TextView q = Ui.tv(this, s == 1 ? warn1 : warn2, 28, textCard ? pal[1] : Color.WHITE, true);
+        TextView q = Ui.tv(this, warn1, 28, textCard ? pal[1] : Color.WHITE, true);
         if (textCard) q.setTypeface(face);
         if (!textCard) {
             int p = Ui.dp(this, 14);
@@ -308,15 +309,17 @@ public class RingActivity extends Activity {
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        TextView yes = Ui.btn(this, "Yes", 0xFF2B2B2B, Color.WHITE);
-        TextView no = Ui.btn(this, "No", 0xFF2B2B2B, Color.WHITE);
-        yes.setTextSize(20);
-        no.setTextSize(20);
+        TextView yes = Ui.pill(this, "Yes", false);
+        TextView no = Ui.pill(this, "No", true);
+        yes.setTextSize(16);
+        no.setTextSize(16);
+        yes.setBackground(Ui.outline(this, 0xE6000000, 0xFF5A5A5A, 6));
+        yes.setGravity(Gravity.CENTER);
+        no.setGravity(Gravity.CENTER);
         yes.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (s == 1) showWarn(2);
-                else finishAlarm();
+                finishAlarm();
             }
         });
         no.setOnClickListener(new View.OnClickListener() {
