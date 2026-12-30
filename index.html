@@ -24,7 +24,7 @@ button:active{opacity:.7}
 /* viewer */
 #vwrap{position:fixed;inset:0;background:#000}
 #rv{width:100%;height:100%;object-fit:contain;background:#000}
-#chip{position:fixed;top:max(12px,env(safe-area-inset-top));left:12px;right:12px;display:flex;justify-content:space-between;gap:8px;pointer-events:none}
+#chip{position:fixed;top:max(12px,env(safe-area-inset-top));left:12px;right:12px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;pointer-events:none}
 .pill{background:rgba(11,13,18,.72);border-radius:999px;padding:7px 12px;font-size:13px;font-weight:600;backdrop-filter:blur(6px)}
 .live{color:#5be08a}.warn{color:#ffd166}.bad{color:#ff7b7b}
 #bottom{position:fixed;left:0;right:0;bottom:0;padding:12px 12px max(14px,env(safe-area-inset-bottom));display:flex;align-items:center;justify-content:space-between;gap:10px;background:linear-gradient(transparent,rgba(0,0,0,.7))}
@@ -161,7 +161,16 @@ function cameraScreen(ID){
     if(hidden) return 'away';
     return 'studying';
   }
-  function snapshot(){ return {t:'s', status: status(), breakUntil: breakUntil > Date.now() ? breakUntil : 0, studied: stats.studied, pickups: stats.pickups, wide: wide}; }
+  let bat = null, shareLoc = ls.get('sc_loc', false), loc = null, geoId = null;
+  try{ if(navigator.getBattery) navigator.getBattery().then(b => { bat = b; }); }catch(e){}
+  function geoOn(){
+    if(geoId != null || !navigator.geolocation) return;
+    geoId = navigator.geolocation.watchPosition(p => { loc = {lat: p.coords.latitude, lon: p.coords.longitude, acc: Math.round(p.coords.accuracy), at: Date.now()}; },
+      e => { loc = null; }, {enableHighAccuracy: false, maximumAge: 60000, timeout: 30000});
+  }
+  function geoOff(){ if(geoId != null){ try{ navigator.geolocation.clearWatch(geoId); }catch(e){} geoId = null; } loc = null; }
+  if(shareLoc) geoOn();
+  function snapshot(){ return {t:'s', bat: bat ? {l: Math.round(bat.level * 100), c: bat.charging} : null, loc: (shareLoc && loc) ? loc : null, status: status(), breakUntil: breakUntil > Date.now() ? breakUntil : 0, studied: stats.studied, pickups: stats.pickups, wide: wide}; }
   function broadcast(){ const m = snapshot(); conns.forEach(c => { try{ if(c.open) c.send(m); }catch(e){} }); }
 
   async function openCam(kind){
@@ -335,7 +344,7 @@ function cameraScreen(ID){
       (casting ? '<button class="red" id="b-stop">Stop casting</button>' : '<button id="b-start">Start casting</button>') +
       (onBreak ? '<button class="alt" id="b-end">End break</button>' : '<button class="alt" id="b-b10">Break 10m</button><button class="alt" id="b-b20">Break 20m</button>') +
       '<button class="alt" id="b-mode">Camera: ' + (mode === 'auto' ? 'Auto' : mode === 'rear' ? 'Back' : 'Front') + '</button>' +
-      '<button class="alt" id="b-lens">Lens</button><button class="alt" id="b-cal">Recalibrate</button><button class="alt" id="b-dim">Screen off</button><button class="alt" id="b-save">Battery saver: ' + (save ? 'ON' : 'OFF') + '</button>';
+      '<button class="alt" id="b-lens">Lens</button><button class="alt" id="b-cal">Recalibrate</button><button class="alt" id="b-dim">Screen off</button><button class="alt" id="b-loc">Share location: ' + (shareLoc ? 'ON' : 'OFF') + '</button><button class="alt" id="b-save">Battery saver: ' + (save ? 'ON' : 'OFF') + '</button>';
     const g = id => document.getElementById(id);
     if(g('b-stop')) g('b-stop').onclick = stopCasting;
     if(g('b-start')) g('b-start').onclick = startCasting;
@@ -357,6 +366,11 @@ function cameraScreen(ID){
     };
     g('b-cal').onclick = () => { det.ref = det.g ? det.g.slice() : null; det.picked = false; broadcast(); setStat('Spot saved. Put the phone on the stand.'); };
     g('b-dim').onclick = () => setDim(true);
+    g('b-loc').onclick = () => {
+      shareLoc = !shareLoc; ls.set('sc_loc', shareLoc);
+      if(shareLoc) geoOn(); else geoOff();
+      paintBar(); broadcast(); setStat(shareLoc ? 'Location sharing on. Allow location when the browser asks.' : 'Location sharing off.');
+    };
     g('b-save').onclick = async () => {
       save = !save; ls.set('sc_save', save);
       if(camLive()) await swapCamera(det.picked ? 'front' : 'rear');
@@ -424,7 +438,7 @@ function viewerScreen(CAMID){
   holdScreen();
   app.innerHTML =
     '<div id="vwrap"><video id="rv" muted playsinline autoplay></video>' +
-    '<div id="chip"><span class="pill" id="p1">Connecting</span><span class="pill" id="p2"></span></div>' +
+    '<div id="chip"><span class="pill" id="p1">Connecting</span><span class="pill" id="p2"></span><a class="pill" id="p4" target="_blank" rel="noopener" style="pointer-events:auto;color:#9fb3ff;text-decoration:none"></a></div>' +
     '<div id="bottom"><span class="pill" id="p3"></span><button id="talk" class="alt">Hold to talk</button></div></div>' +
     '<div id="offscreen"><h1>He is not studying</h1><p id="offsub"></p><p class="small">This screen checks again by itself. You can leave it open.</p></div>';
   const $ = id => document.getElementById(id);
@@ -452,6 +466,15 @@ function viewerScreen(CAMID){
     else if(s === 'picked'){ p1.textContent = 'Phone picked up'; p1.className = 'pill warn'; }
     else if(s === 'away'){ p1.textContent = 'Left the camera page (phone in use?)'; p1.className = 'pill warn'; }
     else { p1.textContent = 'Studying, live'; p1.className = 'pill live'; }
+    const p4 = $('p4');
+    let t4 = '';
+    if(state.bat) t4 += (state.bat.c ? '⚡ ' : '🔋 ') + state.bat.l + '%';
+    if(state.loc){
+      const age = Math.max(0, Math.round((Date.now() - state.loc.at) / 60000));
+      t4 += (t4 ? '  |  ' : '') + '📍 Map' + (age > 1 ? ' (' + age + ' min ago)' : '');
+      p4.href = 'https://www.google.com/maps?q=' + state.loc.lat + ',' + state.loc.lon;
+    } else p4.removeAttribute('href');
+    p4.textContent = t4;
     $('p3').textContent = 'Studied ' + fmtDur(state.studied) + ' | Pick-ups ' + state.pickups;
   }
   function onData(d){
