@@ -625,7 +625,7 @@ public class CamService extends Service {
         if (tickN % 2 == 0) pushStatus();
         if (peer != null) {
             long now = System.currentTimeMillis();
-            if (!connected && now - sessStart > 40000) endSession("could not connect in 40 seconds");
+            if (!connected && now - sessStart > 50000) endSession("could not connect in 50 seconds");
             else if (disconnectAt > 0 && now - disconnectAt > 20000) endSession("connection lost");
         }
         if (tickN % 1800 == 0) publishPresence();

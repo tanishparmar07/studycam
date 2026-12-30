@@ -61,8 +61,8 @@ public class ViewerActivity extends Activity {
                 if (connected && now - lastStatus > 14000) {
                     d("No data for 14s, reconnecting");
                     reconnect();
-                } else if (!connected && now - sessStart > 15000) {
-                    d("No answer in 15s");
+                } else if (!connected && now - sessStart > 35000) {
+                    d("No connection in 35s");
                     reconnect();
                 }
             }
