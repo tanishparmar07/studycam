@@ -147,6 +147,8 @@ function cameraScreen(ID){
   let stats = ls.get('sc_stats', null);
   if(!stats || stats.d !== today()) stats = {d: today(), studied: 0, pickups: 0};
   let peer = null, casting = false, localStream = null, lenses = [], lensIdx = -1;
+  let save = ls.get('sc_save', true);
+  function setDim(on){ const d = document.getElementById('dim'), p = document.getElementById('pv'); if(d) d.style.display = on ? 'flex' : 'none'; if(p) p.style.visibility = on ? 'hidden' : 'visible'; if(!on) lastTouch = Date.now(); }
   let breakUntil = 0, hidden = false, wide = true, retryT = null, mode = 'auto';
   const conns = new Set(), calls = new Set();
   const det = Motion.make();
@@ -163,7 +165,7 @@ function cameraScreen(ID){
   function broadcast(){ const m = snapshot(); conns.forEach(c => { try{ if(c.open) c.send(m); }catch(e){} }); }
 
   async function openCam(kind){
-    const base = {width:{ideal:1280}, height:{ideal:720}, frameRate:{ideal:20, max:24}};
+    const base = save ? {width:{ideal:854}, height:{ideal:480}, frameRate:{ideal:12, max:15}} : {width:{ideal:1280}, height:{ideal:720}, frameRate:{ideal:20, max:24}};
     let v;
     if(kind === 'front') v = Object.assign({facingMode:'user'}, base);
     else if(lensIdx >= 0 && lenses[lensIdx]) v = Object.assign({deviceId:{exact:lenses[lensIdx].deviceId}}, base);
@@ -246,8 +248,8 @@ function cameraScreen(ID){
           if(s.track && s.track.kind === 'video'){
             const p = s.getParameters();
             if(!p.encodings || !p.encodings.length) p.encodings = [{}];
-            p.encodings[0].maxBitrate = 1500000;
-            p.encodings[0].maxFramerate = 20;
+            p.encodings[0].maxBitrate = save ? 600000 : 1500000;
+            p.encodings[0].maxFramerate = save ? 12 : 20;
             p.degradationPreference = 'maintain-framerate';
             await s.setParameters(p);
           }
@@ -333,7 +335,7 @@ function cameraScreen(ID){
       (casting ? '<button class="red" id="b-stop">Stop casting</button>' : '<button id="b-start">Start casting</button>') +
       (onBreak ? '<button class="alt" id="b-end">End break</button>' : '<button class="alt" id="b-b10">Break 10m</button><button class="alt" id="b-b20">Break 20m</button>') +
       '<button class="alt" id="b-mode">Camera: ' + (mode === 'auto' ? 'Auto' : mode === 'rear' ? 'Back' : 'Front') + '</button>' +
-      '<button class="alt" id="b-lens">Lens</button><button class="alt" id="b-cal">Recalibrate</button><button class="alt" id="b-dim">Screen off</button>';
+      '<button class="alt" id="b-lens">Lens</button><button class="alt" id="b-cal">Recalibrate</button><button class="alt" id="b-dim">Screen off</button><button class="alt" id="b-save">Battery saver: ' + (save ? 'ON' : 'OFF') + '</button>';
     const g = id => document.getElementById(id);
     if(g('b-stop')) g('b-stop').onclick = stopCasting;
     if(g('b-start')) g('b-start').onclick = startCasting;
@@ -354,7 +356,13 @@ function cameraScreen(ID){
       setStat();
     };
     g('b-cal').onclick = () => { det.ref = det.g ? det.g.slice() : null; det.picked = false; broadcast(); setStat('Spot saved. Put the phone on the stand.'); };
-    g('b-dim').onclick = () => { document.getElementById('dim').style.display = 'flex'; };
+    g('b-dim').onclick = () => setDim(true);
+    g('b-save').onclick = async () => {
+      save = !save; ls.set('sc_save', save);
+      if(camLive()) await swapCamera(det.picked ? 'front' : 'rear');
+      calls.forEach(c => tune(c));
+      paintBar(); setStat(save ? 'Battery saver on: lower quality, screen goes black after 10 seconds.' : 'Battery saver off: sharper video, more battery use.');
+    };
   }
 
   async function begin(){
@@ -371,7 +379,7 @@ function cameraScreen(ID){
       '<div id="bar"></div></div>' +
       '<div id="dim"><span>tap to wake</span></div>';
     const pv = document.getElementById('pv'); pv.srcObject = localStream;
-    document.getElementById('dim').addEventListener('pointerdown', ev => { ev.stopPropagation(); document.getElementById('dim').style.display = 'none'; lastTouch = Date.now(); });
+    document.getElementById('dim').addEventListener('pointerdown', ev => { ev.stopPropagation(); setDim(false); });
     document.addEventListener('pointerdown', () => { lastTouch = Date.now(); });
     const rb = document.getElementById('reply');
     rb.addEventListener('pointerdown', e => { e.preventDefault(); try{ rb.setPointerCapture(e.pointerId); }catch(x){} setReply(true); });
@@ -389,7 +397,7 @@ function cameraScreen(ID){
       n++; if(n % 10 === 0) ls.set('sc_stats', stats);
       if(n % 2 === 0) broadcast();
       if(n % 5 === 0) setStat();
-      if(Date.now() - lastTouch > 30000 && !det.picked){ document.getElementById('dim').style.display = 'flex'; }
+      if(Date.now() - lastTouch > (save ? 10000 : 30000) && !det.picked){ setDim(true); }
     }, 1000);
   }
 
@@ -400,7 +408,7 @@ function cameraScreen(ID){
     const ev = Motion.step(det, {lin: lin, g: [ag.x, ag.y, ag.z]}, Date.now());
     if(ev === 'pickup'){
       stats.pickups++; ls.set('sc_stats', stats);
-      document.getElementById('dim').style.display = 'none'; lastTouch = Date.now();
+      setDim(false);
       if(camLive()) swapCamera('front'); paintBar(); broadcast(); setStat();
     }else if(ev === 'putback'){
       if(camLive()) swapCamera('rear'); paintBar(); broadcast(); setStat();
